@@ -191,31 +191,98 @@ def main() -> int:
         closure_ok, closure_measured, closure_details = verify_closure(run_dir, frozen)
     p3 = {"outcome": "PASS" if closure_ok else "FAIL", "measured": closure_measured}
 
-    # P4: parity smoke evidence
+    # P4: parity smoke / diagnostics evidence
     smoke = run_dir / "SMOKE_PASS.json"
     smoke_ok = False
     smoke_note = "missing"
     if smoke.exists():
         try:
             s = load_json(smoke)
-            smoke_ok = s.get("status") == "PASS" and not s.get("blockers")
-            smoke_note = f"status={s.get('status')} workers={s.get('workers_compared')}"
+            smoke_ok = s.get("status") == "PASS" and not s.get("blockers") and bool(s.get("real_multiprocessing"))
+            smoke_note = f"status={s.get('status')} workers={s.get('workers_compared')} real_mp={s.get('real_multiprocessing')}"
         except Exception as exc:  # noqa: BLE001
             smoke_note = f"unreadable:{exc}"
-    p4 = {"outcome": "PASS" if smoke_ok else "FAIL", "measured": smoke_note}
+    parity_diag = run_dir / "diagnostics" / "PARITY_DIAGNOSTICS.json"
+    parity_note = "missing"
+    if parity_diag.exists():
+        try:
+            pd = load_json(parity_diag)
+            parity_note = f"status={pd.get('status')} mismatches={pd.get('n_mismatches')}"
+        except Exception as exc:  # noqa: BLE001
+            parity_note = f"unreadable:{exc}"
+    p4 = {"outcome": "PASS" if smoke_ok else "FAIL",
+          "measured": f"smoke={smoke_note}; parity_diagnostics={parity_note}"}
 
-    # P5: no dupes/corruption/basic leakage fields
+    # P5: no dupes/corruption/basic leakage fields + classifier outcome validation
     sel_dupes = len(v2_sel) - len(sel_keys)
     clf_dupes = len(v2_clf) - len(clf_keys)
     map_failures = []
+    sel_by_key = {r.get("key"): r for r in v2_sel if isinstance(r, dict)}
     for r in v2_sel:
         ids = r.get("selected_feature_ids") or []
         if not isinstance(ids, list) or len(set(ids)) != len(ids):
             map_failures.append(r.get("key"))
         if any((not isinstance(i, int)) or i < 0 for i in ids):
             map_failures.append(f"{r.get('key')}:bad_id")
-    p5 = {"outcome": "PASS" if (sel_dupes == 0 and clf_dupes == 0 and not map_failures) else "FAIL",
-          "measured": f"sel_dupes={sel_dupes} clf_dupes={clf_dupes} map_failures={len(map_failures)}"}
+
+    clf_validation_failures = []
+    valid_statuses = {"COMPLETED", "EMPTY_SELECTION", "FIT_ERROR"}
+    for r in v2_clf:
+        rid = r.get("record_id")
+        if not isinstance(rid, str) or rid not in expected_clf:
+            clf_validation_failures.append(f"{rid}:unexpected_or_invalid_key")
+            continue
+        sel_key, clf_name = rid.rsplit("__", 1)
+        sel_rec = sel_by_key.get(sel_key)
+        if sel_rec is None:
+            clf_validation_failures.append(f"{rid}:missing_selection")
+            continue
+        status = r.get("status")
+        if status not in valid_statuses:
+            clf_validation_failures.append(f"{rid}:bad_status")
+            continue
+        for fld in ("dataset", "seed", "fold", "arm", "classifier"):
+            expected = sel_rec.get(fld) if fld != "classifier" else clf_name
+            if r.get(fld) != expected:
+                clf_validation_failures.append(f"{rid}:{fld}_mismatch")
+        if r.get("split_train_sha256") != sel_rec.get("split_train_sha256"):
+            clf_validation_failures.append(f"{rid}:split_hash_mismatch")
+        if r.get("schedule_hash") != sel_rec.get("schedule_hash"):
+            clf_validation_failures.append(f"{rid}:schedule_hash_mismatch")
+        sel_ids = sel_rec.get("selected_feature_ids") or []
+        if r.get("n_selected") != len(sel_ids):
+            clf_validation_failures.append(f"{rid}:n_selected_mismatch")
+        subset_hash = hashlib.sha256(json.dumps([int(x) for x in sel_ids]).encode()).hexdigest()
+        if status == "EMPTY_SELECTION":
+            if len(sel_ids) != 0:
+                clf_validation_failures.append(f"{rid}:empty_status_nonempty_selection")
+            if r.get("accuracy") is not None or r.get("balanced_accuracy") is not None:
+                clf_validation_failures.append(f"{rid}:fabricated_empty_accuracy")
+        else:
+            if r.get("subset_ids_sha256") != subset_hash:
+                clf_validation_failures.append(f"{rid}:subset_hash_mismatch")
+        if status == "COMPLETED":
+            acc = r.get("accuracy")
+            bacc = r.get("balanced_accuracy")
+            n_test = r.get("n_test")
+            n_correct = r.get("n_correct")
+            if not isinstance(acc, (int, float)) or not math.isfinite(float(acc)) or not (0.0 <= float(acc) <= 1.0):
+                clf_validation_failures.append(f"{rid}:bad_accuracy")
+            if not isinstance(bacc, (int, float)) or not math.isfinite(float(bacc)):
+                clf_validation_failures.append(f"{rid}:bad_balanced_accuracy")
+            if not isinstance(n_test, int) or n_test < 0 or not isinstance(n_correct, int):
+                clf_validation_failures.append(f"{rid}:bad_count")
+            elif n_test > 0 and abs((n_correct / n_test) - float(acc)) > 1e-9:
+                clf_validation_failures.append(f"{rid}:accuracy_count_mismatch")
+        if status == "FIT_ERROR":
+            if r.get("accuracy") is not None or r.get("balanced_accuracy") is not None:
+                clf_validation_failures.append(f"{rid}:fabricated_fit_error_accuracy")
+            if "error" not in r:
+                clf_validation_failures.append(f"{rid}:fit_error_missing_error")
+
+    p5 = {"outcome": "PASS" if (sel_dupes == 0 and clf_dupes == 0 and not map_failures and not clf_validation_failures) else "FAIL",
+          "measured": (f"sel_dupes={sel_dupes} clf_dupes={clf_dupes} sel_map_failures={len(map_failures)} "
+                       f"clf_validation_failures={len(clf_validation_failures)}")}
 
     # P6: finalization / batch semantics
     p6_ok = bool(v2_sel) and all(r.get("finalized") is True for r in v2_sel) and all(
@@ -235,12 +302,10 @@ def main() -> int:
         if c == "cart" and p and (p.get("criterion") != "gini" or p.get("random_state") != 11):
             bad_params.append(r.get("record_id"))
         blob = json.dumps(r, sort_keys=True).lower()
-        if "cuml" in blob or "cupy" in blob or "torch" in blob or "cuda" in blob:
-            # allow benign field names? keep conservative: flag for manual review
-            if "execution_model" not in blob or "cuda" in blob:
-                gpu_suspect.append(r.get("record_id"))
+        if "cuml" in blob or "cupy" in blob or "torch" in blob or '"cuda"' in blob:
+            gpu_suspect.append(r.get("record_id"))
     p7 = {"outcome": "PASS" if (not bad_params and not gpu_suspect) else "FAIL",
-          "measured": f"bad_params={len(bad_params)} gpu_suspect={len(gpu_suspect)}"}
+          "measured": f"bad_params={len(bad_params)} gpu_suspect={len(gpu_suspect)} clf_validation_failures={len(clf_validation_failures)}"}
 
     # P8: resource declaration / measurement evidence
     res = frozen.get("parallel_resources") or {}
@@ -284,6 +349,9 @@ def main() -> int:
     (audit_dir / "gate_results.json").write_text(json.dumps(gates, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     (audit_dir / "FINAL_VERDICT.json").write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     (audit_dir / "closure_details.json").write_text(json.dumps(closure_details, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (audit_dir / "classifier_validation_failures.json").write_text(
+        json.dumps({"n_failures": len(clf_validation_failures), "failures": clf_validation_failures[:200]},
+                   indent=2, sort_keys=True) + "\n", encoding="utf-8")
     (audit_dir / "STAGE3D_V2_PARALLEL_AUDIT_REPORT.md").write_text(
         f"# Stage 3D V2 parallel audit\nRun `{run_id}` · {utcnow()} · **{verdict}**\n\n"
         + "\n".join(f"- {k}: {v['outcome']} ({v['measured']})" for k, v in sorted(gates.items()))

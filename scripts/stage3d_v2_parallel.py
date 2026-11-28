@@ -505,6 +505,48 @@ def cmd_preflight(args) -> int:
 
 # ================================================================== smoke
 
+SMOKE_CASES = [
+    {"key": "MADELON_seed11_fold0__D2_V2_pilot", "dataset": "MADELON", "seed": 11, "fold": 0, "arm": "D2_V2_pilot", "metric": "discrete_information"},
+    {"key": "ARCENE_seed11_fold0__D2_V2", "dataset": "ARCENE", "seed": 11, "fold": 0, "arm": "D2_V2", "metric": "discrete_information"},
+    {"key": "SRBCT_seed11_fold0__C2_V2", "dataset": "SRBCT", "seed": 11, "fold": 0, "arm": "C2_V2", "metric": "standard_fisherz_effect_only"},
+    {"key": "SRBCT_seed11_fold0__C4_V2", "dataset": "SRBCT", "seed": 11, "fold": 0, "arm": "C4_V2", "metric": "standard_fisherz_normalized_p"},
+]
+
+COMPARE_FIELDS = ["selected_feature_ids", "n_selected", "n_batches", "pool_flushes",
+                  "finalized", "split_train_sha256", "schedule_hash", "n_features_total"]
+
+
+def _run_smoke_process_pool(cases: list[dict], workers: int, run_id: str, out_dir: Path) -> dict:
+    """Run smoke cases through real ProcessPoolExecutor spawn workers."""
+    import shutil
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    payloads = [{**c, "run_id": run_id, "workers": workers} for c in cases]
+    failures: list[dict] = []
+    done = 0
+    t0 = time.perf_counter()
+    ctx = __import__("multiprocessing").get_context("spawn")
+    with ProcessPoolExecutor(max_workers=workers, mp_context=ctx, initializer=_worker_init, initargs=(1,)) as ex:
+        futs = {ex.submit(run_one_selection, p): p["key"] for p in payloads}
+        for fut in as_completed(futs):
+            key = futs[fut]
+            try:
+                res = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                res = {"ok": False, "key": key, "error": f"{type(exc).__name__}: {exc}"}
+            done += _handle_result(res, out_dir, "key", failures)
+    elapsed = time.perf_counter() - t0
+    records = {}
+    for p in out_dir.glob("*.json"):
+        rec = json.loads(p.read_text(encoding="utf-8"))
+        records[rec.get("key", p.stem)] = rec
+    return {
+        "workers": workers, "elapsed_seconds": round(elapsed, 6),
+        "done": done, "failures": failures, "records": records,
+    }
+
+
 def cmd_smoke(args) -> int:
     run_dir = run_id_dir(args.run_id)
     pp = run_dir / "PREFLIGHT_PASS.json"
@@ -514,45 +556,47 @@ def cmd_smoke(args) -> int:
     smoke_dir = run_dir / "smoke"
     smoke_dir.mkdir(exist_ok=True)
 
-    # Deterministic parity smoke: run selected keys with worker counts 1 and N
-    # through the same run_one_selection function and compare non-timing fields.
-    cases = [
-        {"key": "MADELON_seed11_fold0__D2_V2_pilot", "dataset": "MADELON", "seed": 11, "fold": 0, "arm": "D2_V2_pilot", "metric": "discrete_information"},
-        {"key": "ARCENE_seed11_fold0__D2_V2", "dataset": "ARCENE", "seed": 11, "fold": 0, "arm": "D2_V2", "metric": "discrete_information"},
-        {"key": "SRBCT_seed11_fold0__C2_V2", "dataset": "SRBCT", "seed": 11, "fold": 0, "arm": "C2_V2", "metric": "standard_fisherz_effect_only"},
-        {"key": "SRBCT_seed11_fold0__C4_V2", "dataset": "SRBCT", "seed": 11, "fold": 0, "arm": "C4_V2", "metric": "standard_fisherz_normalized_p"},
-    ]
+    # Real multiprocessing smoke: run the same bounded cases through spawn
+    # ProcessPoolExecutor with workers=1 (process) and workers=N, compare
+    # non-timing fields. Uses temporary smoke subdirs; does not touch selection_records.
+    r1 = _run_smoke_process_pool(SMOKE_CASES, 1, args.run_id, smoke_dir / "parity_w1")
+    rN = _run_smoke_process_pool(SMOKE_CASES, workers, args.run_id, smoke_dir / f"parity_w{workers}")
+
     blockers = []
     results = {}
-    for case in cases:
-        payload = {**case, "run_id": args.run_id, "workers": 1}
-        r1 = run_one_selection(payload)
-        payload_n = {**case, "run_id": args.run_id, "workers": workers}
-        rN = run_one_selection(payload_n)
-        if not r1.get("ok"):
-            blockers.append(f"{case['key']}: single-worker error {r1.get('error')}")
+    for case in SMOKE_CASES:
+        k = case["key"]
+        rec1 = r1["records"].get(k)
+        recN = rN["records"].get(k)
+        if rec1 is None:
+            blockers.append(f"{k}: missing 1-worker record")
             continue
-        if not rN.get("ok"):
-            blockers.append(f"{case['key']}: {workers}-worker-path error {rN.get('error')}")
+        if recN is None:
+            blockers.append(f"{k}: missing {workers}-worker record")
             continue
-        rec1, recN = r1["record"], rN["record"]
-        compare_fields = ["selected_feature_ids", "n_selected", "n_batches", "pool_flushes",
-                          "finalized", "split_train_sha256", "schedule_hash", "n_features_total"]
-        mismatches = {fld: (rec1.get(fld), recN.get(fld)) for fld in compare_fields if rec1.get(fld) != recN.get(fld)}
+        mismatches = {fld: {"w1": rec1.get(fld), f"w{workers}": recN.get(fld)}
+                      for fld in COMPARE_FIELDS if rec1.get(fld) != recN.get(fld)}
         if mismatches:
-            blockers.append(f"{case['key']}: parity mismatch {list(mismatches.keys())}")
-        results[case["key"]] = {
+            blockers.append(f"{k}: parity mismatch {list(mismatches.keys())}")
+        results[k] = {
             "n_selected": rec1.get("n_selected"),
             "finalized": rec1.get("finalized"),
             "parity_ok": not mismatches,
             "mismatch_fields": list(mismatches.keys()),
         }
+    if r1["failures"]:
+        blockers.append(f"worker=1 failures: {r1['failures'][:3]}")
+    if rN["failures"]:
+        blockers.append(f"worker={workers} failures: {rN['failures'][:3]}")
 
     payload_out = {
         "status": "PASS" if not blockers else "BLOCKED",
-        "run_id": args.run_id, "utc": utcnow(), "workers_compared": [1, workers],
+        "run_id": args.run_id, "utc": utcnow(),
+        "workers_compared": [1, workers],
+        "real_multiprocessing": True,
+        "timings_seconds": {"w1": r1["elapsed_seconds"], f"w{workers}": rN["elapsed_seconds"]},
         "results": results, "blockers": blockers,
-        "note": "Parity smoke compares same selection function output; it is not a full benchmark.",
+        "note": "Real spawn ProcessPoolExecutor smoke on bounded cases; compares non-timing fields only. Not a full benchmark.",
     }
     if blockers:
         write_once(run_dir / "SMOKE_BLOCKED.json", payload_out)
@@ -560,6 +604,94 @@ def cmd_smoke(args) -> int:
         return 1
     write_once(run_dir / "SMOKE_PASS.json", payload_out)
     print(f"  smoke PASS: {json.dumps(results)}")
+    return 0
+
+
+# =============================================================== parity / benchmark
+
+def _default_parity_cases() -> list[dict]:
+    return list(SMOKE_CASES)
+
+
+def cmd_parity(args) -> int:
+    """Measured parity diagnostics on bounded selection keys (user-run only)."""
+    run_dir = run_id_dir(args.run_id)
+    if not (run_dir / "PREFLIGHT_PASS.json").exists():
+        raise SystemExit("PREFLIGHT_PASS.json missing")
+    ref_w = validate_workers(args.reference_workers)
+    tgt_w = validate_workers(args.workers)
+    cases = _default_parity_cases()
+    diag_dir = run_dir / "diagnostics"
+    diag_dir.mkdir(exist_ok=True)
+
+    r_ref = _run_smoke_process_pool(cases, ref_w, args.run_id, diag_dir / f"parity_ref_w{ref_w}")
+    r_tgt = _run_smoke_process_pool(cases, tgt_w, args.run_id, diag_dir / f"parity_tgt_w{tgt_w}")
+
+    mismatches_all = []
+    per_key = {}
+    for c in cases:
+        k = c["key"]
+        a = r_ref["records"].get(k)
+        b = r_tgt["records"].get(k)
+        if not a or not b:
+            mismatches_all.append({"key": k, "error": "missing record"})
+            per_key[k] = {"ok": False, "error": "missing record"}
+            continue
+        mm = {f: {"ref": a.get(f), "tgt": b.get(f)} for f in COMPARE_FIELDS if a.get(f) != b.get(f)}
+        if mm:
+            mismatches_all.append({"key": k, "mismatch_fields": list(mm.keys())})
+        per_key[k] = {"ok": not mm, "mismatch_fields": list(mm.keys()), "n_selected": a.get("n_selected")}
+    out = {
+        "status": "PASS" if not mismatches_all else "FAIL",
+        "run_id": args.run_id, "utc": utcnow(),
+        "reference_workers": ref_w, "target_workers": tgt_w,
+        "real_multiprocessing": True,
+        "n_cases": len(cases), "n_mismatches": len(mismatches_all),
+        "mismatches": mismatches_all, "per_key": per_key,
+        "timings_seconds": {f"w{ref_w}": r_ref["elapsed_seconds"], f"w{tgt_w}": r_tgt["elapsed_seconds"]},
+    }
+    atomic_write_json(diag_dir / "PARITY_DIAGNOSTICS.json", out)
+    print(f"  parity diagnostics: {out['status']} mismatches={len(mismatches_all)}")
+    return 0 if out["status"] == "PASS" else 1
+
+
+def cmd_benchmark(args) -> int:
+    """Measured speed diagnostics on bounded selection keys (user-run only)."""
+    run_dir = run_id_dir(args.run_id)
+    if not (run_dir / "PREFLIGHT_PASS.json").exists():
+        raise SystemExit("PREFLIGHT_PASS.json missing")
+    workers = [validate_workers(int(w)) for w in args.workers]
+    cases = _default_parity_cases()
+    diag_dir = run_dir / "diagnostics"
+    diag_dir.mkdir(exist_ok=True)
+
+    runs = {}
+    for w in workers:
+        r = _run_smoke_process_pool(cases, w, args.run_id, diag_dir / f"bench_w{w}")
+        per_key_sec = {k: rec.get("selection_seconds") for k, rec in r["records"].items()}
+        runs[str(w)] = {
+            "workers": w,
+            "wall_clock_seconds": r["elapsed_seconds"],
+            "n_cases": len(cases),
+            "n_failures": len(r["failures"]),
+            "failures": r["failures"][:10],
+            "per_key_selection_seconds": per_key_sec,
+        }
+    wall = {k: v["wall_clock_seconds"] for k, v in runs.items()}
+    base = wall.get("1")
+    speedup = {k: (base / v if base and v else None) for k, v in wall.items()}
+    out = {
+        "status": "MEASURED", "run_id": args.run_id, "utc": utcnow(),
+        "real_multiprocessing": True,
+        "cases": [c["key"] for c in cases],
+        "runs": runs,
+        "wall_clock_seconds": wall,
+        "speedup_vs_1_worker": speedup,
+        "note": "Bounded diagnostic only; not a scientific speedup claim. User must collect RSS/CPU/I/O separately.",
+    }
+    atomic_write_json(run_dir / "BENCHMARK.json", out)
+    atomic_write_json(diag_dir / "SPEED_DIAGNOSTICS.json", out)
+    print(f"  benchmark diagnostics written: {run_dir / 'BENCHMARK.json'}")
     return 0
 
 
@@ -841,6 +973,17 @@ def main() -> int:
     p.add_argument("--run-id", required=True)
     p.add_argument("--workers", type=int, default=2)
     p.set_defaults(func=cmd_smoke)
+
+    p = sub.add_parser("parity")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--reference-workers", type=int, default=1)
+    p.add_argument("--workers", type=int, default=2)
+    p.set_defaults(func=cmd_parity)
+
+    p = sub.add_parser("benchmark")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--workers", type=int, nargs="+", default=[1, 2])
+    p.set_defaults(func=cmd_benchmark)
 
     p = sub.add_parser("evaluate")
     p.add_argument("--run-id", required=True)

@@ -15,7 +15,9 @@
 ```text
 python scripts/stage3d_v2_parallel.py prepare   --config PATH --run-id RUN_ID
 python scripts/stage3d_v2_parallel.py preflight --run-id RUN_ID
-python scripts/stage3d_v2_parallel.py smoke     --run-id RUN_ID [--workers {1,2,4}]   # default 2
+python scripts/stage3d_v2_parallel.py smoke     --run-id RUN_ID [--workers {1,2,4}]   # default 2, real spawn multiprocessing
+python scripts/stage3d_v2_parallel.py parity    --run-id RUN_ID [--reference-workers 1] [--workers {1,2,4}]
+python scripts/stage3d_v2_parallel.py benchmark --run-id RUN_ID [--workers 1 2 4]
 python scripts/stage3d_v2_parallel.py evaluate  --run-id RUN_ID --authorize-full-evaluation [--workers {1,2,4}] [--resume]
 python scripts/stage3d_v2_parallel.py classify  --run-id RUN_ID --authorize-classification [--workers {1,2,4}] [--resume]
 python scripts/stage3d_v2_parallel.py status    --run-id RUN_ID
@@ -63,15 +65,14 @@ printf '%s\n' "$?" > "$RUN_DIR/ruff_preflight.exit"
 # 4) Preflight (user-run)
 python scripts/stage3d_v2_parallel.py preflight --run-id "$RUN_ID"
 
-# 5) Parity smoke (user-run) - compares same selection logic output fields
+# 5) Real multiprocessing parity smoke (user-run)
 python scripts/stage3d_v2_parallel.py smoke --run-id "$RUN_ID" --workers 2
 
-# 6) Bounded speed benchmark (user-run, optional, separate run IDs recommended)
-# Run small bounded pilots, one dataset at a time initially; record wall-clock, p50/p95, RSS, CPU.
+# 6) Measured parity/speed diagnostics (user-run, bounded; writes diagnostics/*.json and BENCHMARK.json)
+python scripts/stage3d_v2_parallel.py parity --run-id "$RUN_ID" --reference-workers 1 --workers 2
+python scripts/stage3d_v2_parallel.py benchmark --run-id "$RUN_ID" --workers 1 2
+# Optional: /usr/bin/time -v for RSS/CPU; record p50/p95 manually if desired.
 # Do NOT write into active serial run. Do NOT claim speedup without measured data.
-# Example pattern (user decides datasets/keys and records metrics manually):
-#   /usr/bin/time -v python scripts/stage3d_v2_parallel.py evaluate --run-id <bench_run> --authorize-full-evaluation --workers 1
-#   /usr/bin/time -v python scripts/stage3d_v2_parallel.py evaluate --run-id <bench_run2> --authorize-full-evaluation --workers 2
 
 # 7) Full parallel evaluation (user-run, after smoke PASS)
 python scripts/stage3d_v2_parallel.py evaluate \

@@ -95,10 +95,13 @@ def test_run_one_selection_returns_error_on_missing_dataset(runner):
     assert "error" in res
 
 
-def test_audit_has_p_gates(audit):
+def test_audit_has_p_gates_and_classifier_validation(audit):
     src = AUDIT_PATH.read_text(encoding="utf-8")
     for g in ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10"]:
         assert g in src
+    assert "clf_validation_failures" in src
+    assert "PARITY_DIAGNOSTICS.json" in src or "parity_diagnostics" in src
+    assert "BENCHMARK.json" in src
 
 
 def test_parallel_config_separate(runner):
@@ -108,3 +111,18 @@ def test_parallel_config_separate(runner):
     assert "stage3d_v2_parallel" in text
     assert "workers_allowed: [1, 2, 4]" in text or "workers_allowed" in text
     assert "cpu_only: true" in text
+
+
+def test_smoke_uses_real_multiprocessing(runner):
+    src = RUNNER_PATH.read_text(encoding="utf-8")
+    assert "real_multiprocessing" in src
+    assert "ProcessPoolExecutor" in src
+    assert "_run_smoke_process_pool" in src
+
+
+def test_parity_and_benchmark_commands_exist(runner):
+    src = RUNNER_PATH.read_text(encoding="utf-8")
+    assert "def cmd_parity" in src
+    assert "def cmd_benchmark" in src
+    assert "PARITY_DIAGNOSTICS.json" in src
+    assert "BENCHMARK.json" in src
