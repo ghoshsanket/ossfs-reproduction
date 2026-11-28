@@ -131,8 +131,8 @@ def evaluate_gates(evidence: dict) -> tuple[dict, str]:
                        f"equality={clf_keys == expected_clf} dupes={clf_dupes} "
                        f"statuses_ok={statuses_ok}")}
 
-    v2_j = evidence.get("v2_j", None)
-    v1_j = evidence.get("v1_j", None)
+    v2_j = evidence.get("v2_j")
+    v1_j = evidence.get("v1_j")
     paired_cart = list(evidence.get("paired_cart", []))
     missing_pairs = list(evidence.get("missing_pairs", []))
     v1_cart_dupes = list(evidence.get("v1_cart_dupes", []))
@@ -157,8 +157,8 @@ def evaluate_gates(evidence: dict) -> tuple[dict, str]:
                        f"finite={finite_acc} arcene_complete={arcene_complete} "
                        f"fit_errors={fit_statuses.count('FIT_ERROR')}")}
 
-    pytest_exit = evidence.get("pytest_exit", None)
-    ruff_exit = evidence.get("ruff_exit", None)
+    pytest_exit = evidence.get("pytest_exit")
+    ruff_exit = evidence.get("ruff_exit")
     preflight_pass = evidence.get("preflight_pass", False)
     e9 = {"outcome": "PASS" if (pytest_exit == 0 and ruff_exit == 0 and preflight_pass is True) else "FAIL",
           "measured": (f"pytest_exit={pytest_exit} ruff_exit={ruff_exit} "
@@ -209,7 +209,7 @@ def load_frozen_protocol(path: Path) -> dict:
     except Exception as exc:  # noqa: BLE001 - re-raise with a useful diagnosis
         raise RuntimeError(f"FROZEN_PROTOCOL_UNREADABLE: {type(exc).__name__}: {exc}") from exc
     if not isinstance(result, dict):
-        raise RuntimeError(
+        raise RuntimeError(  # noqa: TRY004 - named protocol error, preserve RuntimeError contract
             f"FROZEN_PROTOCOL_INVALID: expected a YAML mapping, got {type(result).__name__}"
         )
     return result
@@ -460,6 +460,7 @@ def main() -> int:
 
     # ---- E6: Fisher oracle ------------------------------------------
     from scipy import stats as _st
+
     from ossfs_dd_stage3d.standard_fisherz import marginal_fisherz as _mfz
     rng6 = np.random.default_rng(20261118)
     oracle_cases = []
@@ -484,14 +485,14 @@ def main() -> int:
                    f"max_dp={worst_p:.3e} tol_Z=1e-8 tol_p=1e-10")
 
     # ---- E8: Jaccard + paired joins ----------------------------------
-    expected_arc_seeds = set(range(11, 21))  # placeholder, replaced below if possible
-    # derive ARCENE seeds from expected_sel keys
+    # derive ARCENE seeds/folds from expected_sel keys
     arc_seeds_v2 = set()
     arc_folds_v2 = set()
     for k in expected_sel:
         p = split_selection_key(k)
         if p and p[0] == "ARCENE" and p[1] == "D2_V2":
-            arc_seeds_v2.add(p[2]); arc_folds_v2.add(p[3])
+            arc_seeds_v2.add(p[2])
+            arc_folds_v2.add(p[3])
     if not arc_seeds_v2:
         arc_seeds_v2 = {11, 17, 23, 31, 47, 59, 71, 83, 97, 109}
         arc_folds_v2 = {0, 1, 2, 3, 4}

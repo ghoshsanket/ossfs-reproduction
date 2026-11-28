@@ -75,9 +75,9 @@ def main() -> int:
 
     lines = ["# Stage 3D V2 comparison report", "",
              f"Run `{run_id}` · generated {utcnow()} · audit verdict **{audit_verdict}**", "",
-             "> **Note:** This report is descriptive. It is not valid scientific evidence "
-             "unless the independent audit verdict is `COMPARISON_EVIDENCE_PASS` with "
-             "exit code 0 and complete gate evidence.", "",
+             ("> **Note:** This report is descriptive. It is not valid scientific evidence "
+              "unless the independent audit verdict is `COMPARISON_EVIDENCE_PASS` with "
+              "exit code 0 and complete gate evidence."), "",
              "## Hypotheses", ""]
     lines += [f"- {k}: {v}" for k, v in sorted(hypotheses.items())]
     lines += ["", "## Selection summary", "", "| Dataset | Runs | Mean n_selected |", "|---|---|---|"]

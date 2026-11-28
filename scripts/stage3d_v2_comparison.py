@@ -447,8 +447,8 @@ def cmd_evaluate(args) -> int:
         try:
             if json.loads(path.read_text()).get("status") != "PASS":
                 raise SystemExit(f"REFUSED: {label} did not pass")
-        except json.JSONDecodeError:
-            raise SystemExit(f"REFUSED: {label} file is corrupt")
+        except json.JSONDecodeError as err:
+            raise SystemExit(f"REFUSED: {label} file is corrupt") from err
     frozen = load_frozen(args.run_id)
     manifest = json.loads((run_dir / "comparison_key_manifest.json").read_text())
     expected_sel = manifest["selection_keys"]
@@ -474,8 +474,8 @@ def cmd_evaluate(args) -> int:
             # D: resume must VERIFY the existing record, never blindly skip it.
             try:
                 existing = json.loads(rec_path.read_text())
-            except json.JSONDecodeError:
-                raise SystemExit(f"CORRUPT_RECORD: {key} is not valid JSON; refusing to resume")
+            except json.JSONDecodeError as err:
+                raise SystemExit(f"CORRUPT_RECORD: {key} is not valid JSON; refusing to resume") from err
             if (existing.get("key") != key
                     or existing.get("method_version") != "batch_score_shared_v2"
                     or existing.get("finalized") is not True
@@ -561,8 +561,8 @@ def cmd_classify(args) -> int:
         try:
             if json.loads(path.read_text(encoding="utf-8")).get("status") != "PASS":
                 raise SystemExit(f"REFUSED: {label} did not pass")
-        except json.JSONDecodeError:
-            raise SystemExit(f"REFUSED: {label} file is corrupt")
+        except json.JSONDecodeError as err:
+            raise SystemExit(f"REFUSED: {label} file is corrupt") from err
     frozen = load_frozen(args.run_id)
     manifest = json.loads((run_dir / "comparison_key_manifest.json").read_text(encoding="utf-8"))
     expected_clf = manifest["classifier_keys"]
@@ -585,8 +585,8 @@ def cmd_classify(args) -> int:
         p = sel_dir / f"{key}.json"
         try:
             r = json.loads(p.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            raise SystemExit(f"CORRUPT_RECORD: {key}")
+        except json.JSONDecodeError as err:
+            raise SystemExit(f"CORRUPT_RECORD: {key}") from err
         if (r.get("key") != key
                 or r.get("method_version") != "batch_score_shared_v2"
                 or r.get("finalized") is not True
@@ -669,9 +669,8 @@ def cmd_classify(args) -> int:
             for fld in ("accuracy", "balanced_accuracy", "n_correct", "n_test"):
                 if fld not in existing:
                     raise SystemExit(f"STALE_CACHE: {key} missing field {fld}")
-        if status == "FIT_ERROR":
-            if "error" not in existing:
-                raise SystemExit(f"STALE_CACHE: {key} FIT_ERROR missing error")
+        if status == "FIT_ERROR" and "error" not in existing:
+            raise SystemExit(f"STALE_CACHE: {key} FIT_ERROR missing error")
 
     done = 0
     for key in expected_clf:
@@ -679,8 +678,8 @@ def cmd_classify(args) -> int:
         if rec_path.exists():
             try:
                 existing = json.loads(rec_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                raise SystemExit(f"CORRUPT_RECORD: {key} is not valid JSON")
+            except json.JSONDecodeError as err:
+                raise SystemExit(f"CORRUPT_RECORD: {key} is not valid JSON") from err
             sel_key, clf_name = key.rsplit("__", 1)
             sel_rec = sel_cache[sel_key]
             validate_existing(existing, key, sel_rec, clf_name)
