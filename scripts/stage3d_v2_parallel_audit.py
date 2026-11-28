@@ -319,10 +319,11 @@ def main() -> int:
                 missing_params.append(f"{rid}:missing_estimator_params")
             elif expected_params and c in expected_params and p != expected_params[c]:
                 bad_params.append(rid)
-        elif status in ("EMPTY_SELECTION", "FIT_ERROR"):
+        elif status in ("EMPTY_SELECTION", "FIT_ERROR") and (
+            r.get("accuracy") is not None or r.get("balanced_accuracy") is not None
+        ):
             # failed/non-fit records must not be treated as successful accuracy evidence
-            if r.get("accuracy") is not None or r.get("balanced_accuracy") is not None:
-                bad_params.append(f"{rid}:fabricated_accuracy")
+            bad_params.append(f"{rid}:fabricated_accuracy")
         blob = json.dumps(r, sort_keys=True).lower()
         if "cuml" in blob or "cupy" in blob or "torch" in blob or '"cuda"' in blob:
             gpu_suspect.append(rid)

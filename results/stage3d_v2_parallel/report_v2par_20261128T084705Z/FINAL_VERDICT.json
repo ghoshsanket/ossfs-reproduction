@@ -1,0 +1,8 @@
+{
+  "gpu_not_enabled": true,
+  "parallel_performance_not_measured": true,
+  "run_id": "v2par_20261128T084705Z",
+  "utc": "2026-11-28T09:13:18Z",
+  "v2_scientific_results_unchanged": true,
+  "verdict": "PARALLEL_AUDIT_PASS"
+}

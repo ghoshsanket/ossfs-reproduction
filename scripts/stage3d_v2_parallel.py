@@ -243,7 +243,7 @@ def run_one_classification(payload: dict) -> dict:
                 return SVC(kernel="linear", C=1.0, tol=0.001, max_iter=2000000)
             if clf == "cart":
                 return DecisionTreeClassifier(criterion="gini", splitter="best", random_state=11)
-            raise ValueError(clf)
+            raise ValueError(clf)  # noqa: TRY301
 
         def subset_hash(ids: list[int]) -> str:
             return hashlib.sha256(json.dumps([int(x) for x in ids]).encode()).hexdigest()
