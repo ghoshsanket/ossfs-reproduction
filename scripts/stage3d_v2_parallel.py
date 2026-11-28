@@ -224,7 +224,7 @@ def run_one_classification(payload: dict) -> dict:
 
     from ossfs_dd_data.workspace import splits_dir
 
-    key = payload["key"]
+    key = payload.get("key") or payload.get("record_id")
     try:
         sel_rec = payload["selection_record"]
         clf_name = payload["classifier"]
@@ -589,14 +589,77 @@ def cmd_smoke(args) -> int:
     if rN["failures"]:
         blockers.append(f"worker={workers} failures: {rN['failures'][:3]}")
 
+    # Real multiprocessing classifier smoke: use same record format as main run.
+    clf_smoke = {"status": "SKIPPED"}
+    sel_smoke_key = "MADELON_seed11_fold0__D2_V2_pilot"
+    sel_smoke_rec = r1["records"].get(sel_smoke_key)
+    if sel_smoke_rec and not blockers:
+        clf_key = f"{sel_smoke_key}__knn"
+        clf_payload_base = {
+            "key": clf_key, "record_id": clf_key, "classifier": "knn",
+            "selection_record": sel_smoke_rec, "run_id": args.run_id,
+        }
+        clf_w1_dir = smoke_dir / "clf_parity_w1"
+        clf_wN_dir = smoke_dir / f"clf_parity_w{workers}"
+        import shutil
+        for d in (clf_w1_dir, clf_wN_dir):
+            if d.exists():
+                shutil.rmtree(d)
+            d.mkdir(parents=True, exist_ok=True)
+        def _run_clf_smoke(w: int, out_dir: Path):
+            payloads = [{**clf_payload_base, "workers": w}]
+            failures = []
+            done = 0
+            ctx = __import__("multiprocessing").get_context("spawn")
+            with ProcessPoolExecutor(max_workers=w, mp_context=ctx, initializer=_worker_init, initargs=(1,)) as ex:
+                futs = {ex.submit(run_one_classification, p): p["record_id"] for p in payloads}
+                for fut in as_completed(futs):
+                    k = futs[fut]
+                    try:
+                        res = fut.result()
+                    except Exception as exc:  # noqa: BLE001
+                        res = {"ok": False, "key": k, "error": f"{type(exc).__name__}: {exc}"}
+                    done += _handle_result(res, out_dir, "record_id", failures)
+            recs = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in out_dir.glob("*.json")}
+            return {"done": done, "failures": failures, "records": recs}
+        c1 = _run_clf_smoke(1, clf_w1_dir)
+        cN = _run_clf_smoke(workers, clf_wN_dir)
+        rec1 = c1["records"].get(clf_key)
+        recN = cN["records"].get(clf_key)
+        clf_compare = ["record_id", "classifier", "status", "dataset", "seed", "fold", "arm",
+                       "method_version", "accuracy", "balanced_accuracy", "n_correct", "n_test",
+                       "n_selected", "subset_ids_sha256", "split_train_sha256", "schedule_hash",
+                       "estimator_params"]
+        clf_mm = {}
+        if rec1 is None or recN is None:
+            blockers.append(f"classifier smoke missing record: {clf_key}")
+        else:
+            clf_mm = {f: {"w1": rec1.get(f), f"w{workers}": recN.get(f)}
+                      for f in clf_compare if rec1.get(f) != recN.get(f)}
+            if clf_mm:
+                blockers.append(f"classifier smoke parity mismatch: {list(clf_mm.keys())}")
+            if rec1.get("status") != "COMPLETED":
+                blockers.append(f"classifier smoke status not COMPLETED: {rec1.get('status')}")
+        if c1["failures"] or cN["failures"]:
+            blockers.append(f"classifier smoke failures: {c1['failures'][:2]} {cN['failures'][:2]}")
+        clf_smoke = {
+            "status": "PASS" if not any("classifier smoke" in str(b) for b in blockers) else "BLOCKED",
+            "key": clf_key, "parity_ok": not clf_mm and rec1 is not None and recN is not None,
+            "mismatch_fields": list(clf_mm.keys()),
+        }
+    elif not sel_smoke_rec:
+        blockers.append("classifier smoke skipped: missing MADELON selection smoke record")
+
     payload_out = {
         "status": "PASS" if not blockers else "BLOCKED",
         "run_id": args.run_id, "utc": utcnow(),
         "workers_compared": [1, workers],
         "real_multiprocessing": True,
         "timings_seconds": {"w1": r1["elapsed_seconds"], f"w{workers}": rN["elapsed_seconds"]},
-        "results": results, "blockers": blockers,
-        "note": "Real spawn ProcessPoolExecutor smoke on bounded cases; compares non-timing fields only. Not a full benchmark.",
+        "results": results,
+        "classifier_smoke": clf_smoke,
+        "blockers": blockers,
+        "note": "Real spawn ProcessPoolExecutor smoke on bounded selection+classifier cases; compares non-timing fields only. Not a full benchmark.",
     }
     if blockers:
         write_once(run_dir / "SMOKE_BLOCKED.json", payload_out)
@@ -641,6 +704,34 @@ def cmd_parity(args) -> int:
         if mm:
             mismatches_all.append({"key": k, "mismatch_fields": list(mm.keys())})
         per_key[k] = {"ok": not mm, "mismatch_fields": list(mm.keys()), "n_selected": a.get("n_selected")}
+
+    # Optional: compare against frozen serial V2 reference run records.
+    serial_compare = {"enabled": False}
+    serial_run_id = getattr(args, "serial_run_id", None)
+    if serial_run_id:
+        serial_dir = Path(os.environ.get("RESEARCH_OUTPUT_ROOT", "")) / "ossfs-dd-reproduction" / "stage3d_v2" / f"comparison_{serial_run_id}" / "selection_records"
+        serial_compare = {"enabled": True, "serial_run_id": serial_run_id, "serial_dir": str(serial_dir), "mismatches": []}
+        for c in cases:
+            k = c["key"]
+            sp = serial_dir / f"{k}.json"
+            cur = r_ref["records"].get(k)
+            if not sp.exists():
+                serial_compare["mismatches"].append({"key": k, "error": "missing serial reference record"})
+                continue
+            if cur is None:
+                serial_compare["mismatches"].append({"key": k, "error": "missing current record"})
+                continue
+            try:
+                srec = json.loads(sp.read_text(encoding="utf-8"))
+            except Exception as err:  # noqa: BLE001
+                serial_compare["mismatches"].append({"key": k, "error": f"unreadable serial record: {err}"})
+                continue
+            mm = {f: {"serial": srec.get(f), "current": cur.get(f)} for f in COMPARE_FIELDS if srec.get(f) != cur.get(f)}
+            if mm:
+                serial_compare["mismatches"].append({"key": k, "mismatch_fields": list(mm.keys())})
+        if serial_compare["mismatches"]:
+            mismatches_all.extend([{"key": m["key"], "serial_reference": m} for m in serial_compare["mismatches"]])
+
     out = {
         "status": "PASS" if not mismatches_all else "FAIL",
         "run_id": args.run_id, "utc": utcnow(),
@@ -648,6 +739,7 @@ def cmd_parity(args) -> int:
         "real_multiprocessing": True,
         "n_cases": len(cases), "n_mismatches": len(mismatches_all),
         "mismatches": mismatches_all, "per_key": per_key,
+        "serial_reference_compare": serial_compare,
         "timings_seconds": {f"w{ref_w}": r_ref["elapsed_seconds"], f"w{tgt_w}": r_tgt["elapsed_seconds"]},
     }
     atomic_write_json(diag_dir / "PARITY_DIAGNOSTICS.json", out)
@@ -913,7 +1005,7 @@ def cmd_classify(args) -> int:
             done_existing += 1
             continue
         payloads.append({
-            "key": key, "classifier": clf_name,
+            "key": key, "record_id": key, "classifier": clf_name,
             "selection_record": sel_rec, "workers": workers,
         })
 
@@ -978,6 +1070,7 @@ def main() -> int:
     p.add_argument("--run-id", required=True)
     p.add_argument("--reference-workers", type=int, default=1)
     p.add_argument("--workers", type=int, default=2)
+    p.add_argument("--serial-run-id", default=None, help="Optional frozen serial V2 comparison run ID for reference parity")
     p.set_defaults(func=cmd_parity)
 
     p = sub.add_parser("benchmark")

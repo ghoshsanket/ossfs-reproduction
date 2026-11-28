@@ -113,11 +113,13 @@ def test_parallel_config_separate(runner):
     assert "cpu_only: true" in text
 
 
-def test_smoke_uses_real_multiprocessing(runner):
+def test_smoke_uses_real_multiprocessing_and_classifier_smoke(runner):
     src = RUNNER_PATH.read_text(encoding="utf-8")
     assert "real_multiprocessing" in src
     assert "ProcessPoolExecutor" in src
     assert "_run_smoke_process_pool" in src
+    assert "classifier_smoke" in src
+    assert "run_one_classification" in src
 
 
 def test_parity_and_benchmark_commands_exist(runner):
@@ -126,3 +128,18 @@ def test_parity_and_benchmark_commands_exist(runner):
     assert "def cmd_benchmark" in src
     assert "PARITY_DIAGNOSTICS.json" in src
     assert "BENCHMARK.json" in src
+    assert "serial-run-id" in src
+
+
+def test_classify_payload_includes_record_id_and_worker_accepts_it(runner):
+    src = RUNNER_PATH.read_text(encoding="utf-8")
+    # dispatcher uses p["record_id"]; payload must include it
+    assert '"record_id": key' in src or "'record_id': key" in src
+    # worker should accept either key or record_id
+    assert 'payload.get("key") or payload.get("record_id")' in src
+
+
+def test_audit_requires_exact_params_for_completed(audit):
+    src = AUDIT_PATH.read_text(encoding="utf-8")
+    assert "missing_estimator_params" in src
+    assert "expected_params" in src

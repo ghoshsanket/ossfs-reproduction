@@ -291,21 +291,44 @@ def main() -> int:
 
     # P7: sklearn params identical, no GPU estimator substitution
     bad_params = []
+    missing_params = []
     gpu_suspect = []
+    expected_params = {}
+    try:
+        from sklearn.neighbors import KNeighborsClassifier
+        from sklearn.svm import SVC
+        from sklearn.tree import DecisionTreeClassifier
+        def _canon(est):
+            return {k: (v if isinstance(v, (int, float, str, bool, type(None))) else str(v))
+                    for k, v in sorted(est.get_params(deep=False).items())}
+        expected_params = {
+            "knn": _canon(KNeighborsClassifier(n_neighbors=5, weights="uniform", metric="minkowski", p=2)),
+            "svm": _canon(SVC(kernel="linear", C=1.0, tol=0.001, max_iter=2000000)),
+            "cart": _canon(DecisionTreeClassifier(criterion="gini", splitter="best", random_state=11)),
+        }
+    except Exception as exc:  # noqa: BLE001
+        bad_params.append(f"cannot_build_expected_params:{exc}")
+
     for r in v2_clf:
+        rid = r.get("record_id")
         c = r.get("classifier")
+        status = r.get("status")
         p = r.get("estimator_params")
-        if c == "knn" and p and p.get("n_neighbors") != 5:
-            bad_params.append(r.get("record_id"))
-        if c == "svm" and p and (p.get("kernel") != "linear" or p.get("C") != 1.0 or p.get("max_iter") != 2000000):
-            bad_params.append(r.get("record_id"))
-        if c == "cart" and p and (p.get("criterion") != "gini" or p.get("random_state") != 11):
-            bad_params.append(r.get("record_id"))
+        if status == "COMPLETED":
+            if not isinstance(p, dict):
+                missing_params.append(f"{rid}:missing_estimator_params")
+            elif expected_params and c in expected_params and p != expected_params[c]:
+                bad_params.append(rid)
+        elif status in ("EMPTY_SELECTION", "FIT_ERROR"):
+            # failed/non-fit records must not be treated as successful accuracy evidence
+            if r.get("accuracy") is not None or r.get("balanced_accuracy") is not None:
+                bad_params.append(f"{rid}:fabricated_accuracy")
         blob = json.dumps(r, sort_keys=True).lower()
         if "cuml" in blob or "cupy" in blob or "torch" in blob or '"cuda"' in blob:
-            gpu_suspect.append(r.get("record_id"))
-    p7 = {"outcome": "PASS" if (not bad_params and not gpu_suspect) else "FAIL",
-          "measured": f"bad_params={len(bad_params)} gpu_suspect={len(gpu_suspect)} clf_validation_failures={len(clf_validation_failures)}"}
+            gpu_suspect.append(rid)
+    p7 = {"outcome": "PASS" if (not bad_params and not missing_params and not gpu_suspect) else "FAIL",
+          "measured": (f"bad_params={len(bad_params)} missing_params={len(missing_params)} "
+                       f"gpu_suspect={len(gpu_suspect)} clf_validation_failures={len(clf_validation_failures)}")}
 
     # P8: resource declaration / measurement evidence
     res = frozen.get("parallel_resources") or {}
