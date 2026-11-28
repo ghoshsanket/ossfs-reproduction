@@ -1,0 +1,57 @@
+# Stage 3D V2 PARALLEL — frozen protocol (separately versioned)
+# Derived from stage3d_v2_comparison_v1.yaml scientific grid; does NOT replace it.
+# Scientific grid, classifiers, thresholds, and key derivation are identical.
+# Parallel execution settings are explicitly versioned and audited separately.
+
+schema_version: 1
+stage: "3d_v2_parallel"
+frozen_utc: "PLACEHOLDER_STAMPED_AT_PREPARE_TIME"
+freeze_note: "In-process chronological freeze. NOT an independently attested preregistration."
+declared_as_preregistration: false
+based_on_scientific_protocol: "configs/stage3d_v2_comparison_v1.yaml"
+
+authorization:
+  datasets: [ARCENE, DEXTER, MADELON, GINA, GISETTE, SRBCT, LYMPHOMA, PROSTATE, LEUKEMIA]
+  forbidden: [DLBCL, BREAST]
+  required_manifest_status: EXACT_VERIFIED
+
+experiment:
+  name: "stage3d_v2_parallel"
+  arms:
+    D2_V2: {datasets: [ARCENE], seeds: [11,17,23,31,47,59,71,83,97,109], folds: [0,1,2,3,4], metric: discrete_information}
+    D2_V2_pilot: {datasets: [DEXTER, MADELON, GINA, GISETTE], seeds: [11,17,23], folds: [0,1,2,3,4], metric: discrete_information}
+    C2_V2: {datasets: [SRBCT, LYMPHOMA, PROSTATE, LEUKEMIA], seeds: [11,17,23], folds: [0,1,2,3,4], metric: standard_fisherz_effect_only}
+    C4_V2: {datasets: [SRBCT, LYMPHOMA, PROSTATE, LEUKEMIA], seeds: [11,17,23], folds: [0,1,2,3,4], metric: standard_fisherz_normalized_p}
+  canonical_arms: [D2_V2, C2_V2, C4_V2]
+  nominal_selections: 230
+  nominal_classifier_outcomes: 690
+  classifiers: [knn, svm, cart]
+  classifier_params:
+    knn: {n_neighbors: 5, weights: uniform, metric: minkowski, p: 2}
+    svm: {kernel: linear, C: 1.0, tol: 0.001, max_iter: 2000000, probability: false}
+    cart: {criterion: gini, splitter: best, random_state: 11}
+  batch_sizes: {rule: "p<=2000:10, 2001..10000:25, p>10000:50"}
+  pool_size: 100
+  k1: 1.0
+  k2: 2.0
+  mode: matlab_compatible_v1
+  entry_file: mi2
+
+parallel_resources:
+  execution_model: "process_pool"
+  spawn_safe: true
+  workers_allowed: [1, 2, 4]
+  default_workers: 1
+  max_workers: 4
+  blas_threads_per_worker: 1
+  cpu_only: true
+  memory_target_gib: 32
+  write_strategy: "parent_atomic_publish"
+  per_worker_dataset_cache: "bounded_read_only_optional"
+  forbid_within_selection_parallelism: true
+
+hypotheses:
+  H_CPU: "Multi-worker V2 selection/classification preserves exact non-timing fields vs serial reference; wall-clock may improve."
+  H_GPU: "Exploratory only. No GPU required for primary comparison."
+
+gates: [P1, P2, P3, P4, P5, P6, P7, P8, P9, P10]
