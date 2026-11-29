@@ -1,0 +1,106 @@
+# Stage 4A — root-cause investigation (frozen diagnostic protocol)
+# Implementation-only artifact. NOT executed by OpenCode. NOT a preregistration.
+# Exploratory/post-hoc: hypotheses informed by already-viewed V2 parallel results.
+
+schema_version: 1
+stage: "4a_root_cause_investigation"
+frozen_utc: "PLACEHOLDER_STAMPED_AT_PREPARE_TIME"
+freeze_note: "In-process chronological freeze. NOT an independently attested preregistration."
+declared_as_preregistration: false
+exploratory_post_hoc: true
+
+source:
+  run_id: "v2par_20261128T084705Z"
+  layout: "stage3d_v2_parallel/comparison_{run_id}"
+  required_files:
+    - "FROZEN_PROTOCOL.yaml"
+    - "SOURCE_CONFIG.yaml"
+    - "closure_hashes.json"
+    - "comparison_key_manifest.json"
+    - "selection_records"
+    - "classifiers"
+
+authorization:
+  datasets: [ARCENE, DEXTER, MADELON, GINA, GISETTE, SRBCT, LYMPHOMA, PROSTATE, LEUKEMIA]
+  forbidden: [DLBCL, BREAST]
+  required_manifest_status: EXACT_VERIFIED
+
+phase_a:
+  name: "svm_conditioning"
+  independent_ledger: true
+  nominal_fits: 45
+  datasets: [GINA, MADELON, GISETTE]
+  seeds: [11, 17, 23]
+  folds: [0, 1, 2, 3, 4]
+  arm: "D2_V2_pilot"
+  classifier: "svm"
+  baseline_status_filter: ["COMPLETED"]  # must be present; nonconverged preserved separately
+  estimator:
+    type: "Pipeline"
+    steps:
+      - name: "scaler"
+        class: "sklearn.preprocessing.StandardScaler"
+        params: {}
+      - name: "svm"
+        class: "sklearn.svm.SVC"
+        params:
+          kernel: "linear"
+          C: 1.0
+          tol: 0.001
+          max_iter: 2000000
+          probability: false
+  no_new_selection: true
+  no_hyperparameter_search: true
+  held_out_scoring: "once_per_predetermined_fit_only"
+
+phase_b:
+  name: "v2_trace_replay"
+  independent_ledger: true
+  nominal_replays: 8
+  cases:
+    - {dataset: ARCENE, arm: D2_V2, seeds: [11, 17], folds: [0, 1], metric: discrete_information}
+    - {dataset: DEXTER, arm: D2_V2_pilot, seeds: [11, 17], folds: [0, 1], metric: discrete_information}
+  optional_extreme_case_diagnostics:
+    enabled_by_default: false
+    cases:
+      - {dataset: ARCENE, arm: D2_V2, seed: 31, fold: 3, metric: discrete_information}
+      - {dataset: ARCENE, arm: D2_V2, seed: 83, fold: 1, metric: discrete_information}
+  parity_required_before_interpretation: true
+  reuse:
+    scheduler: "ossfs_dd_stage3d.scheduler.make_schedule"
+    discrete_factory: "ossfs_dd_stage3d.selector.make_discrete_batch_v2"
+    continuous_factory: "ossfs_dd_stage3d.selector.make_continuous_batch_v2"
+    selector_classes_read_only:
+      - "ossfs_dd_stage3d.batch_selector_v2.BatchSelectorV2"
+      - "ossfs_dd_stage3d.batch_selector.BatchSelector"
+  frozen_params:
+    k1: 1.0
+    k2: 2.0
+    pool_size: 100
+    mode: "matlab_compatible_v1"
+
+synthetic_oracles:
+  no_real_data: true
+  no_model_training: true
+
+parallel_resources:
+  execution_model: "process_pool_spawn_parent_atomic_publish"
+  spawn_safe: true
+  workers_allowed: [1, 2, 4]
+  default_workers: 2
+  blas_threads_per_worker: 1
+  cpu_only: true
+  forbid_within_selection_parallelism: true
+
+gates:
+  technical:
+    - "exact_phase_a_coverage_45"
+    - "exact_phase_b_coverage_8"
+    - "baseline_linkage_hash_checks"
+    - "phase_b_parity_8_of_8"
+    - "trace_accounting_checks"
+    - "synthetic_oracles"
+  scientific_separate:
+    - "H1_scaled_svm_convergence"
+    - "H2_directional_mismatch_promotion_fraction"
+    - "H3_cardinality_diagnostics"
