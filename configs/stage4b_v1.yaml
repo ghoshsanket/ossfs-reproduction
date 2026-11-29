@@ -1,0 +1,94 @@
+# Stage 4B — MI bias investigation and cardinality-controlled pilot
+# Implementation-only artifact. NOT executed by OpenCode. NOT a preregistration.
+# Exploratory/post-hoc: informed by previously observed V2/Stage 4A results.
+
+schema_version: 1
+stage: "4b_mi_bias_cardinality_pilot"
+frozen_utc: "PLACEHOLDER_STAMPED_AT_PREPARE_TIME"
+freeze_note: "In-process chronological freeze. NOT an independently attested preregistration."
+declared_as_preregistration: false
+exploratory_post_hoc: true
+
+source:
+  v2_run_id: "v2par_20261128T084705Z"
+  v2_layout: "stage3d_v2_parallel/comparison_{run_id}"
+  stage4a_run_id: "stage4a_20261129T050443Z"
+  stage4a_layout: "stage4a/{run_id}"
+  required_v2_files:
+    - "FROZEN_PROTOCOL.yaml"
+    - "SOURCE_CONFIG.yaml"
+    - "closure_hashes.json"
+    - "comparison_key_manifest.json"
+    - "selection_records"
+  required_stage4a_files:
+    - "FROZEN_PROTOCOL.yaml"
+    - "SOURCE_CONFIG.yaml"
+    - "closure_hashes.json"
+    - "consumed_inputs_manifest.json"
+    - "STAGE4A_AUDIT.json"
+    - "phase_b_records"
+
+authorization:
+  datasets: [ARCENE, DEXTER, MADELON, GINA, GISETTE, SRBCT, LYMPHOMA, PROSTATE, LEUKEMIA]
+  forbidden: [DLBCL, BREAST]
+  required_manifest_status: EXACT_VERIFIED
+
+workload:
+  exact_cases:
+    - {dataset: ARCENE, arm: D2_V2, metric: discrete_information, seeds: [11, 17], folds: [0, 1]}
+    - {dataset: DEXTER, arm: D2_V2_pilot, metric: discrete_information, seeds: [11, 17], folds: [0, 1]}
+  nominal_diagnostic_cases: 8
+  nominal_pilot_selections: 16
+
+diagnose:
+  random_feature_sample_size: 64
+  random_pair_sample_size: 32
+  traced_pair_sample_size_per_type: 32
+  traced_pair_types: [promotion, redundancy]
+  global_label_permutations: 32
+  conditional_permutations: 32
+  strata: [random_features, random_pairs, traced_promotion_pairs, traced_redundancy_pairs]
+  max_marginal_items: 512
+  max_pair_items: 768
+  no_all_pairs_matrix: true
+
+encoding:
+  b0: "raw_unchanged"
+  b1:
+    method_id: "batch_score_shared_v2_cardinality_q4_v1"
+    preserve_if_unique_leq: 8
+    quantiles: [0.25, 0.50, 0.75]
+    quantile_method: "inverted_cdf"
+    binning: "searchsorted_left_remove_duplicate_edges_ge_max_dense_reencode"
+    max_bins: 4
+    target_dependent: false
+
+pilot:
+  arms:
+    - {id: B0_raw, method_version: batch_score_shared_v2}
+    - {id: B1_cardinality_q4, method_version: batch_score_shared_v2_cardinality_q4_v1}
+  classifier_fits: 0
+  held_out_scoring: 0
+  reuse_frozen_v2_selector: true
+  frozen_params: {k1: 1.0, k2: 2.0, pool_size: 100, mode: matlab_compatible_v1}
+
+parallel_resources:
+  execution_model: "process_pool_spawn_parent_atomic_publish"
+  workers_allowed: [1, 2, 4]
+  default_workers: 2
+  blas_threads_per_worker: 1
+  cpu_only: true
+
+gates:
+  technical:
+    - exact_8_diagnostic_cases
+    - exact_16_pilot_records
+    - exact_sample_counts_and_permutation_counts
+    - conditional_control_provenance_and_degeneracy
+    - finite_valid_metrics
+    - b0_historical_parity_8_of_8
+    - b1_accounting_and_bounds_8_of_8
+    - consumed_source_hashes
+    - preflight_tests_lint_exit_0
+    - no_errors_or_unauthorized_data
+  scientific_separate: [H1, H2, H3]
