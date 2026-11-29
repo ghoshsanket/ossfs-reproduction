@@ -110,3 +110,104 @@ def test_runbook_has_required_commands():
     txt = RUNBOOK.read_text(encoding="utf-8")
     for token in ["prepare", "preflight", "svm", "trace", "audit", "report", "STAGE4A_IMPLEMENTATION_ONLY"]:
         assert token in txt
+
+
+def test_mi_joint_symmetry_xor_and_unequal_samples():
+    import numpy as np
+    import pytest
+    mod = _load_module()
+
+    # symmetry for 2D joint vs 1D label
+    x = np.array([0, 0, 1, 1, 0, 1])
+    z = np.array([0, 1, 0, 1, 1, 0])
+    y = np.array([0, 1, 1, 0, 1, 0])
+    xz = np.column_stack([x, z])
+    zx = np.column_stack([z, x])
+    mi_xz = mod._mi_bits_from_arrays(xz, y)
+    mi_zx = mod._mi_bits_from_arrays(zx, y)
+    assert abs(mi_xz - mi_zx) < 1e-10, (mi_xz, mi_zx)
+
+    # XOR joint information = 1 bit, marginals near 0
+    xx = np.array([0, 0, 1, 1])
+    zz = np.array([0, 1, 0, 1])
+    yy = np.array([0, 1, 1, 0])
+    assert abs(mod._mi_bits_from_arrays(xx, yy)) < 1e-10
+    assert abs(mod._mi_bits_from_arrays(zz, yy)) < 1e-10
+    assert abs(mod._mi_bits_from_arrays(np.column_stack([xx, zz]), yy) - 1.0) < 1e-10
+
+    # unequal sample counts must raise
+    with pytest.raises(ValueError, match="unequal sample counts"):
+        mod._mi_bits_from_arrays(np.array([0, 1, 0]), np.array([0, 1]))
+
+
+def test_source_classifier_directory_loading(tmp_path):
+    mod = _load_module()
+    src = tmp_path / "src"
+    (src / "classification_records").mkdir(parents=True)
+    rec = {"record_id": "DS_seed11_fold0__D2_V2_pilot__svm", "status": "COMPLETED"}
+    p = src / "classification_records" / "DS_seed11_fold0__D2_V2_pilot__svm.json"
+    p.write_text(__import__("json").dumps(rec), encoding="utf-8")
+    loaded = mod.load_source_classifier(src, rec["record_id"])
+    assert loaded["record_id"] == rec["record_id"]
+    # old wrong dir should not be used
+    (src / "classifiers").mkdir(parents=True, exist_ok=True)
+    bad = src / "classifiers" / p.name
+    bad.write_text(__import__("json").dumps({"record_id": rec["record_id"], "status": "WRONG"}), encoding="utf-8")
+    loaded2 = mod.load_source_classifier(src, rec["record_id"])
+    assert loaded2["status"] == "COMPLETED"
+
+
+def test_synthetic_trace_parity_against_frozen_v2_selector():
+    import numpy as np
+    from ossfs_dd_stage3d.scheduler import batch_size_for_p, make_schedule
+    from ossfs_dd_stage3d.selector import make_discrete_batch_v2
+
+    mod = _load_module()
+    rng = np.random.default_rng(0)
+    n, p = 60, 40
+    X = rng.normal(size=(n, p))
+    y = np.array([0, 1] * (n // 2))
+    # make some features informative
+    X[y == 1, 0] += 2.0
+    X[y == 1, 1] += 1.5
+    order = np.arange(p, dtype=np.int64)
+    sched = make_schedule(order, "SYNTH", 11, 0)
+    flat = sched["flattened_order"]
+    B = batch_size_for_p(p)
+
+    # frozen reference
+    bs, _, _ = make_discrete_batch_v2(y)
+    j = 0
+    while j < len(flat):
+        chunk = [int(x) for x in flat[j:j + B]]
+        cols = [X[:, x].copy() for x in chunk]
+        bs.consume_batch(chunk, cols)
+        j += B
+    bs.finalize_stream()
+    ref_ids = [int(v) for v in bs.candidates.feature_ids()]
+
+    # instrumented
+    inst = mod.InstrumentedBatchSelectorV2(y, metric="discrete_information", use_evidence=False)
+    j = 0
+    while j < len(flat):
+        chunk = [int(x) for x in flat[j:j + B]]
+        cols = [X[:, x].copy() for x in chunk]
+        inst.bs.consume_batch(chunk, cols)
+        j += B
+    inst.bs.finalize_stream()
+    got_ids = [int(v) for v in inst.bs.candidates.feature_ids()]
+
+    assert got_ids == ref_ids
+    assert len(got_ids) == len(ref_ids)
+    assert int(inst.bs.state.n_batches) == int(bs.state.n_batches)
+    assert int(inst.bs.state.pool_flushes) == int(bs.state.pool_flushes)
+    assert bool(getattr(inst.bs, "_finalized", False)) is bool(getattr(bs, "_finalized", False))
+    acc = mod._trace_accounting(inst.events, {
+        "promoted_from_pool": inst.bs.state.promoted_from_pool,
+        "redundancy_removals": inst.bs.state.redundancy_removals,
+    }, got_ids)
+    assert acc["accounting_seen_ok"] is True
+    assert acc["accounting_final_ok"] is True
+    assert acc["no_duplicate_final_ids"] is True
+
+

@@ -211,7 +211,7 @@ def load_source_selection(src: Path, sel_key: str) -> dict:
 
 
 def load_source_classifier(src: Path, rec_id: str) -> dict:
-    p = src / "classifiers" / f"{rec_id}.json"
+    p = src / "classification_records" / f"{rec_id}.json"
     if not p.exists():
         raise FileNotFoundError(f"missing classifier record: {p}")
     return load_json(p)
@@ -238,7 +238,6 @@ def verify_baseline_record_integrity(sel_rec: dict, clf_rec: dict, ds: str, seed
         errs.append(f"{sel_key}: finalized not true")
     if not isinstance(sel_rec.get("method_version"), str):
         errs.append(f"{sel_key}: missing method_version")
-    # classifier linkage
     rid = _classifier_key(ds, seed, fold, arm, "svm")
     if clf_rec.get("record_id") != rid:
         errs.append(f"{rid}: classifier record_id mismatch")
@@ -253,6 +252,98 @@ def verify_baseline_record_integrity(sel_rec: dict, clf_rec: dict, ds: str, seed
     expected_subset = subset_ids_sha256(ids)
     if clf_rec.get("subset_ids_sha256") != expected_subset:
         errs.append(f"{rid}: subset_ids_sha256 mismatch")
+    return errs
+
+
+def verify_consumed_inputs_manifest(rd: Path) -> list[str]:
+    errs: list[str] = []
+    p = rd / "consumed_inputs_manifest.json"
+    if not p.exists():
+        return ["consumed_inputs_manifest.json missing"]
+    try:
+        man = load_json(p)
+    except Exception as exc:  # noqa: BLE001
+        return [f"consumed_inputs_manifest unreadable: {exc}"]
+    inputs = man.get("inputs", [])
+    if not isinstance(inputs, list):
+        return ["consumed_inputs_manifest.inputs not list"]
+    for ent in inputs:
+        if not isinstance(ent, dict):
+            errs.append("consumed input entry not dict")
+            continue
+        path_s = ent.get("path")
+        expected = ent.get("sha256")
+        if not isinstance(path_s, str) or not isinstance(expected, str):
+            errs.append(f"invalid consumed input entry: {ent}")
+            continue
+        fp = Path(path_s)
+        if not fp.exists():
+            errs.append(f"consumed input missing: {path_s}")
+            continue
+        actual = sha256_file(fp)
+        if actual != expected:
+            errs.append(f"consumed input hash mismatch: {path_s}")
+    return errs
+
+
+def verify_stage4a_closure_hashes(rd: Path) -> list[str]:
+    errs: list[str] = []
+    p = rd / "closure_hashes.json"
+    if not p.exists():
+        return ["closure_hashes.json missing"]
+    try:
+        closure = load_json(p)
+    except Exception as exc:  # noqa: BLE001
+        return [f"closure_hashes unreadable: {exc}"]
+    if not isinstance(closure, dict) or not closure:
+        return ["closure_hashes empty/invalid"]
+    for rel, expected in sorted(closure.items()):
+        if not isinstance(rel, str) or not isinstance(expected, str):
+            errs.append(f"closure bad entry: {rel}")
+            continue
+        fp = (PROJECT / rel).resolve()
+        try:
+            fp.relative_to(PROJECT.resolve())
+        except Exception:
+            errs.append(f"closure outside project: {rel}")
+            continue
+        if not fp.exists():
+            errs.append(f"closure missing: {rel}")
+            continue
+        actual = sha256_file(fp)
+        if actual != expected:
+            errs.append(f"closure hash mismatch: {rel}")
+    return errs
+
+
+def verify_source_closure_hashes(src_dir: Path) -> list[str]:
+    errs: list[str] = []
+    p = src_dir / "closure_hashes.json"
+    if not p.exists():
+        return ["source closure_hashes.json missing"]
+    try:
+        closure = load_json(p)
+    except Exception as exc:  # noqa: BLE001
+        return [f"source closure_hashes unreadable: {exc}"]
+    if not isinstance(closure, dict):
+        return ["source closure_hashes invalid"]
+    # Recompute for entries that resolve under PROJECT; report missing/unresolvable as errors.
+    for rel, expected in sorted(closure.items()):
+        if not isinstance(rel, str) or not isinstance(expected, str):
+            errs.append(f"source closure bad entry: {rel}")
+            continue
+        fp = (PROJECT / rel).resolve()
+        try:
+            fp.relative_to(PROJECT.resolve())
+        except Exception:
+            errs.append(f"source closure outside project: {rel}")
+            continue
+        if not fp.exists():
+            errs.append(f"source closure missing: {rel}")
+            continue
+        actual = sha256_file(fp)
+        if actual != expected:
+            errs.append(f"source closure hash mismatch: {rel}")
     return errs
 
 
@@ -313,7 +404,7 @@ def cmd_prepare(args) -> int:
             missing_baseline.append(f"{rid}: {exc}")
             continue
         _add_consumed("source_selection", src_dir / "selection_records" / f"{sel_key}.json")
-        _add_consumed("source_classifier", src_dir / "classifiers" / f"{rid}.json")
+        _add_consumed("source_classifier", src_dir / "classification_records" / f"{rid}.json")
         integrity_errors.extend(verify_baseline_record_integrity(sel_rec, clf_rec, ds, seed, fold, arm))
 
     for sel_key in phase_b_keys:
@@ -475,7 +566,7 @@ def cmd_preflight(args) -> int:
     src_id = cfg.get("source_run_id")
     src_dir = source_run_dir(src_id)
     for rid in expected_phase_a_keys(cfg):
-        if not (src_dir / "classifiers" / f"{rid}.json").exists():
+        if not (src_dir / "classification_records" / f"{rid}.json").exists():
             blockers.append(f"missing source classifier record: {rid}")
         sel_key = rid.rsplit("__", 1)[0]
         if not (src_dir / "selection_records" / f"{sel_key}.json").exists():
@@ -517,6 +608,11 @@ def cmd_preflight(args) -> int:
 
     if cfg.get("declared_as_preregistration"):
         blockers.append("config falsely declares preregistration")
+
+    # Recompute hashes rather than relying only on prepare-time claims.
+    blockers.extend(verify_consumed_inputs_manifest(rd))
+    blockers.extend(verify_stage4a_closure_hashes(rd))
+    blockers.extend(verify_source_closure_hashes(src_dir))
 
     payload = {
         "schema": SCHEMA, "run_id": args.run_id, "utc": utcnow(),
@@ -802,19 +898,37 @@ def cmd_svm(args) -> int:
 # ---------------------------------------------------------------------------
 # Phase B trace instrumentation (read-only reuse of frozen classes)
 
-def _mi_bits_from_arrays(a, b):
-    # raw MI in bits via contingency; small-table reference for diagnostics.
+def _encode_values_for_mi(values):
     import numpy as np
-    a = np.asarray(a).ravel()
-    b = np.asarray(b).ravel()
-    _, ai = np.unique(a, return_inverse=True)
-    _, bi = np.unique(b, return_inverse=True)
-    n = ai.size
+    arr = np.asarray(values)
+    if arr.ndim == 1:
+        _, inv = np.unique(arr, return_inverse=True)
+    elif arr.ndim == 2:
+        _, inv = np.unique(arr, axis=0, return_inverse=True)
+    else:
+        raise ValueError(f"unsupported ndim for MI encoding: {arr.ndim}")
+    return np.asarray(inv).reshape(-1)
+
+
+def _mi_bits_from_arrays(a, b):
+    # Raw MI in bits via contingency; small-table reference for diagnostics.
+    # 1D: unique scalar values. 2D: unique rows. Never flatten paired-feature
+    # matrices into individual observations.
+    import numpy as np
+    a_arr = np.asarray(a)
+    b_arr = np.asarray(b)
+    n_a = a_arr.shape[0] if a_arr.ndim >= 1 else 1
+    n_b = b_arr.shape[0] if b_arr.ndim >= 1 else 1
+    if n_a != n_b:
+        raise ValueError(f"unequal sample counts: {n_a} vs {n_b}")
+    ai = _encode_values_for_mi(a_arr)
+    bi = _encode_values_for_mi(b_arr)
+    n = int(ai.size)
     if n == 0:
         return 0.0
-    joint = np.zeros((ai.max() + 1, bi.max() + 1), dtype=np.float64)
+    joint = np.zeros((int(ai.max()) + 1, int(bi.max()) + 1), dtype=np.float64)
     for i in range(n):
-        joint[ai[i], bi[i]] += 1.0
+        joint[int(ai[i]), int(bi[i])] += 1.0
     joint /= n
     pa = joint.sum(axis=1, keepdims=True)
     pb = joint.sum(axis=0, keepdims=True)
@@ -864,6 +978,8 @@ class InstrumentedBatchSelectorV2:
         self.events: list[dict[str, Any]] = []
         self.pair_diag: list[dict[str, Any]] = []
         self.pair_counts = {"redundancy": 0, "promotion": 0}
+        self.pair_diag_errors = {"redundancy": 0, "promotion": 0}
+        self.directional_decision_disagreements = {"redundancy": 0, "promotion": 0}
         self.pair_sample_limit_per_type = 2000
         self.pair_sampled = {"redundancy": 0, "promotion": 0}
         self.score_trajectory: list[dict[str, Any]] = []
@@ -898,15 +1014,27 @@ class InstrumentedBatchSelectorV2:
                         mi_zx_y = _mi_bits_from_arrays(np.column_stack([new.vector, c.vector]), bs.labels)
                         su_xy = _su_bits(c.vector, bs.labels)
                         su_zy = _su_bits(new.vector, bs.labels)
+                        red_xz, _ = bs.is_redundant_fn(j_xz, beta)
+                        red_zx, _ = bs.is_redundant_fn(j_zx, beta)
+                        disagree = bool(red_xz) != bool(red_zx)
+                        if disagree:
+                            inst.directional_decision_disagreements["redundancy"] += 1
                         inst.pair_diag.append({
                             "type": "redundancy", "existing_fid": int(c.feature_id), "new_fid": int(new.feature_id),
                             "beta": float(beta), "legacy_J_existing_new": float(j_xz), "legacy_J_new_existing": float(j_zx),
                             "raw_I_xz_y_bits": float(mi_xz_y), "raw_I_zx_y_bits": float(mi_zx_y),
                             "su_x_y": float(su_xy), "su_z_y": float(su_zy),
-                            "redundant": bool(redundant),
+                            "redundant_decision": bool(redundant),
+                            "redundant_opposite_orientation": bool(red_zx),
+                            "directional_decision_disagreement": disagree,
+                            "diag_valid": True,
                         })
                     except Exception as exc:  # noqa: BLE001
-                        inst.pair_diag.append({"type": "redundancy", "error": f"{type(exc).__name__}: {exc}"})
+                        inst.pair_diag_errors["redundancy"] += 1
+                        inst.pair_diag.append({
+                            "type": "redundancy", "existing_fid": int(c.feature_id), "new_fid": int(new.feature_id),
+                            "beta": float(beta), "diag_valid": False, "error": f"{type(exc).__name__}: {exc}",
+                        })
                 if not redundant:
                     continue
                 if new.score < c.score:
@@ -943,14 +1071,26 @@ class InstrumentedBatchSelectorV2:
                             j_ba = bs.joint_fn(b.vector, a.vector, bs.labels, b.score)[0]
                             mi_ab_y = _mi_bits_from_arrays(np.column_stack([a.vector, b.vector]), bs.labels)
                             mi_ba_y = _mi_bits_from_arrays(np.column_stack([b.vector, a.vector]), bs.labels)
+                            prom_ab, _ = bs.promotes_pair_fn(j_ab, beta)
+                            prom_ba, _ = bs.promotes_pair_fn(j_ba, beta)
+                            disagree = bool(prom_ab) != bool(prom_ba)
+                            if disagree:
+                                inst.directional_decision_disagreements["promotion"] += 1
                             inst.pair_diag.append({
                                 "type": "promotion", "a_fid": int(a.feature_id), "b_fid": int(b.feature_id),
                                 "beta": float(beta), "legacy_J_a_b": float(j_ab), "legacy_J_b_a": float(j_ba),
                                 "raw_I_ab_y_bits": float(mi_ab_y), "raw_I_ba_y_bits": float(mi_ba_y),
-                                "promotes": bool(ok),
+                                "promotes_decision": bool(ok),
+                                "promotes_opposite_orientation": bool(prom_ba),
+                                "directional_decision_disagreement": disagree,
+                                "diag_valid": True,
                             })
                         except Exception as exc:  # noqa: BLE001
-                            inst.pair_diag.append({"type": "promotion", "error": f"{type(exc).__name__}: {exc}"})
+                            inst.pair_diag_errors["promotion"] += 1
+                            inst.pair_diag.append({
+                                "type": "promotion", "a_fid": int(a.feature_id), "b_fid": int(b.feature_id),
+                                "beta": float(beta), "diag_valid": False, "error": f"{type(exc).__name__}: {exc}",
+                            })
                     if ok:
                         promoted_positions.extend([a.arrival_position, b.arrival_position])
                         break
@@ -977,7 +1117,9 @@ class InstrumentedBatchSelectorV2:
 
         def wrapped_consume(feature_ids, columns):
             # copy of V2 logic with instrumentation hooks; preserves semantics
-            import math, numpy as np
+            import math
+
+            import numpy as np
             from ossfs_dd.pools import Candidate as _Cand
             from ossfs_dd_stage3d.batch_selector import _safe_score
             if bs._finalized:
@@ -1008,9 +1150,12 @@ class InstrumentedBatchSelectorV2:
             alpha = bs.moments.mean + bs.k1 * bs.moments.std
             beta = bs.moments.mean + bs.k2 * bs.moments.std
             bs.last_alpha, bs.last_beta = alpha, beta
-            if alpha > 1.0: bs.state.alpha_exceeds_one += 1
-            if beta > 1.0: bs.state.beta_exceeds_one += 1
-            if bs.moments.degenerate: bs.state.degenerate_sigma_events += 1
+            if alpha > 1.0:
+                bs.state.alpha_exceeds_one += 1
+            if beta > 1.0:
+                bs.state.beta_exceeds_one += 1
+            if bs.moments.degenerate:
+                bs.state.degenerate_sigma_events += 1
             inst.score_trajectory.append({
                 "batch": batch_n, "alpha": float(alpha), "beta": float(beta),
                 "mu": float(bs.moments.mean), "sigma": float(bs.moments.std),
@@ -1028,11 +1173,15 @@ class InstrumentedBatchSelectorV2:
                 if not math.isfinite(sc):
                     bs.state.immediate_rejects += 1
                     evt = {**base_evt, "decision": "reject", "region": "non-finite score"}
-                    bs.state.events.append(evt); inst.events.append(evt); continue
+                    bs.state.events.append(evt)
+                    inst.events.append(evt)
+                    continue
                 if sc <= alpha:
                     bs.state.immediate_rejects += 1
                     evt = {**base_evt, "decision": "reject", "region": "score <= alpha"}
-                    bs.state.events.append(evt); inst.events.append(evt); continue
+                    bs.state.events.append(evt)
+                    inst.events.append(evt)
+                    continue
                 if sc >= beta:
                     bs.state.direct_accepts += 1
                     bs.candidates.add(_Cand(fid, pos, sc, col))
@@ -1040,12 +1189,15 @@ class InstrumentedBatchSelectorV2:
                     removed = wrapped_redundancy(bs.candidates.items[-1], beta)
                     evt = {**base_evt, "decision": "accept", "region": "score >= beta", "removed": [int(x) for x in removed],
                            "origin": "direct_accept"}
-                    bs.state.events.append(evt); inst.events.append(evt); continue
+                    bs.state.events.append(evt)
+                    inst.events.append(evt)
+                    continue
                 bs.state.deferred += 1
                 bs.pool.add(_Cand(fid, pos, sc, col))
                 bs.state.peak_pool = max(bs.state.peak_pool, len(bs.pool))
                 evt = {**base_evt, "decision": "delay", "region": "alpha < score < beta", "pool_size_now": len(bs.pool)}
-                bs.state.events.append(evt); inst.events.append(evt)
+                bs.state.events.append(evt)
+                inst.events.append(evt)
                 if len(bs.pool) >= bs.pool_size:
                     wrapped_flush("capacity", beta)
             bs.state.final_candidates = len(bs.candidates)
@@ -1193,6 +1345,7 @@ def run_one_phase_b(payload: dict) -> dict:
             "median": float(np.median(scores_arr)) if scores_arr.size else None,
         }
 
+        pair_diag_error_total = int(sum(inst.pair_diag_errors.values()))
         rec = {
             "schema": SCHEMA, "phase": "B", "selection_key": sel_key,
             "dataset": ds, "seed": seed, "fold": fold, "arm": arm, "metric": metric,
@@ -1209,7 +1362,13 @@ def run_one_phase_b(payload: dict) -> dict:
             "split_train_sha256": train_sha,
             "schedule_hash": sched_hash,
             "baseline_n_selected": baseline_sel.get("n_selected"),
+            "actual_promotion_count": int(bs.state.promoted_from_pool),
+            "actual_redundancy_removal_count": int(bs.state.redundancy_removals),
             "pair_counts": inst.pair_counts,
+            "pair_diag_errors": inst.pair_diag_errors,
+            "pair_diag_error_total": pair_diag_error_total,
+            "directional_decision_disagreements": inst.directional_decision_disagreements,
+            "pair_diagnostics_interpretable": pair_diag_error_total == 0,
             "pair_sample_limit_per_type": inst.pair_sample_limit_per_type,
             "pair_diagnostics_sampled": inst.pair_diag[:4000],
             "score_trajectory": inst.score_trajectory[:5000],
@@ -1392,7 +1551,9 @@ def run_synthetic_oracles() -> dict:
 
     # 10) tiny pool promotion accounting oracle
     # simulate decision function behavior
-    ok("promotes_pair_true", promotes_pair(2.0, 1.0, mode="matlab_compatible_v1")[0] is True)
+    # frozen MATLAB-compatible promotion is strictly joint > 2*beta
+    ok("promotes_pair_strict_above", promotes_pair(2.1, 1.0, mode="matlab_compatible_v1")[0] is True)
+    ok("promotes_pair_strict_equal_false", promotes_pair(2.0, 1.0, mode="matlab_compatible_v1")[0] is False)
     ok("is_redundant_true", is_redundant(0.5, 1.0, mode="matlab_compatible_v1")[0] is True)
 
     all_ok = all(r["ok"] for r in results)
@@ -1472,6 +1633,11 @@ def cmd_audit(args) -> int:
         blockers.append(f"phase_b parity failures: {len(parity_failures)}")
     if accounting_failures:
         blockers.append(f"phase_b accounting failures: {len(accounting_failures)}")
+
+    # Recompute hashes rather than relying only on prepare-time claims.
+    blockers.extend(verify_consumed_inputs_manifest(rd))
+    blockers.extend(verify_stage4a_closure_hashes(rd))
+    blockers.extend(verify_source_closure_hashes(src_dir))
 
     # synthetic oracles
     oracles = run_synthetic_oracles()
@@ -1636,8 +1802,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-
-
-
-

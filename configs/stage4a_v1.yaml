@@ -18,7 +18,7 @@ source:
     - "closure_hashes.json"
     - "comparison_key_manifest.json"
     - "selection_records"
-    - "classifiers"
+    - "classification_records"
 
 authorization:
   datasets: [ARCENE, DEXTER, MADELON, GINA, GISETTE, SRBCT, LYMPHOMA, PROSTATE, LEUKEMIA]
