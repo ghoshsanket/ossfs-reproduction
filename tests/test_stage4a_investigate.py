@@ -159,6 +159,7 @@ def test_source_classifier_directory_loading(tmp_path):
 
 def test_synthetic_trace_parity_against_frozen_v2_selector():
     import numpy as np
+
     from ossfs_dd_stage3d.scheduler import batch_size_for_p, make_schedule
     from ossfs_dd_stage3d.selector import make_discrete_batch_v2
 

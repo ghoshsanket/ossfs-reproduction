@@ -433,7 +433,13 @@ def cmd_prepare(args) -> int:
             integrity_errors.extend([f"{sel_key}: {e}" for e in errs])
 
     # dataset/split/order provenance
-    from ossfs_dd_data.workspace import manifest_path, processed_dir, resolve, splits_dir, stream_orders_dir
+    from ossfs_dd_data.workspace import (
+        manifest_path,
+        processed_dir,
+        resolve,
+        splits_dir,
+        stream_orders_dir,
+    )
     prov = {}
     all_ds = sorted(set(cfg["phase_a"]["datasets"] + [c["dataset"] for c in cfg["phase_b"]["cases"]]))
     for ds in all_ds:
@@ -642,13 +648,15 @@ def _canonical_estimator_params(est) -> dict:
 
 def run_one_phase_a(payload: dict) -> dict:
     import warnings as _w
+
     import numpy as np
     from sklearn.metrics import balanced_accuracy_score
     from sklearn.pipeline import Pipeline
     from sklearn.preprocessing import StandardScaler
     from sklearn.svm import SVC
-    from ossfs_dd_data.workspace import splits_dir
+
     from ossfs_dd.runner import load_dataset
+    from ossfs_dd_data.workspace import splits_dir
 
     rid = payload["record_id"]
     try:
@@ -668,9 +676,9 @@ def run_one_phase_a(payload: dict) -> dict:
         train_sha = sha256_bytes(tr.tobytes())
         test_sha = sha256_bytes(te.tobytes())
         if set(tr.tolist()).intersection(te.tolist()):
-            raise RuntimeError("train/test overlap")
+            raise RuntimeError("train/test overlap")  # noqa: TRY301
         if train_sha != sel_rec.get("split_train_sha256"):
-            raise RuntimeError("split_train_sha256 mismatch vs baseline selection")
+            raise RuntimeError("split_train_sha256 mismatch vs baseline selection")  # noqa: TRY301
 
         out = {
             "schema": SCHEMA, "phase": "A", "record_id": rid,
@@ -832,9 +840,9 @@ def cmd_svm(args) -> int:
             try:
                 rec = load_json(rp)
                 if rec.get("record_id") != rid or rec.get("phase") != "A":
-                    raise SystemExit(f"STALE/CORRUPT phase A record: {rp}")
+                    raise SystemExit(f"STALE/CORRUPT phase A record: {rp}")  # noqa: TRY301
                 if rec.get("status") not in {"COMPLETED", "EMPTY_SELECTION", "FIT_ERROR"}:
-                    raise SystemExit(f"invalid phase A status in {rp}")
+                    raise SystemExit(f"invalid phase A status in {rp}")  # noqa: TRY301
                 continue  # already present
             except SystemExit:
                 raise
@@ -1120,6 +1128,7 @@ class InstrumentedBatchSelectorV2:
             import math
 
             import numpy as np
+
             from ossfs_dd.pools import Candidate as _Cand
             from ossfs_dd_stage3d.batch_selector import _safe_score
             if bs._finalized:
@@ -1263,34 +1272,40 @@ def _trace_accounting(events: list[dict], state: dict, final_ids: list[int]) -> 
 
 def run_one_phase_b(payload: dict) -> dict:
     import numpy as np
-    from ossfs_dd_data.workspace import splits_dir, stream_orders_dir
+
     from ossfs_dd.runner import load_dataset
+    from ossfs_dd_data.workspace import splits_dir, stream_orders_dir
     from ossfs_dd_stage3d.scheduler import batch_size_for_p, make_schedule
 
     sel_key = payload["selection_key"]
     try:
-        ds = payload["dataset"]; seed = int(payload["seed"]); fold = int(payload["fold"])
-        arm = payload["arm"]; metric = payload["metric"]
+        ds = payload["dataset"]
+        seed = int(payload["seed"])
+        fold = int(payload["fold"])
+        arm = payload["arm"]
+        metric = payload["metric"]
         source_run_id = payload["source_run_id"]
         baseline_sel = payload["baseline_selection_record"]
         X, y, _ = load_dataset(ds)
         if hasattr(X, "tocsr"):
             X = X.toarray()
-        X = np.asarray(X); y = np.asarray(y)
+        X = np.asarray(X)
+        y = np.asarray(y)
         split = load_json(splits_dir(ds) / f"seed_{seed}.json")
         tr = np.asarray(split["folds"][fold]["train"], dtype=np.int64)
         train_sha = sha256_bytes(tr.tobytes())
         if train_sha != baseline_sel.get("split_train_sha256"):
-            raise RuntimeError("split_train_sha256 mismatch vs baseline")
+            raise RuntimeError("split_train_sha256 mismatch vs baseline")  # noqa: TRY301
         order = np.asarray(load_json(stream_orders_dir(ds) / f"seed_{seed}.json")["arrival_order"], dtype=np.int64)
         sched = make_schedule(order, ds, seed, fold)
         sched_hash = sched["hashes"]["flattened_order_sha256"]
         if sched_hash != baseline_sel.get("schedule_hash"):
-            raise RuntimeError("schedule_hash mismatch vs baseline")
+            raise RuntimeError("schedule_hash mismatch vs baseline")  # noqa: TRY301
 
         B = batch_size_for_p(int(X.shape[1]))
         flat = sched["flattened_order"]
-        Xtr = X[tr]; ytr = y[tr]
+        Xtr = X[tr]
+        ytr = y[tr]
         use_ev = (arm == "C4_V2")
         inst = InstrumentedBatchSelectorV2(ytr, metric=metric, use_evidence=use_ev)
 
@@ -1408,7 +1423,7 @@ def cmd_trace(args) -> int:
             try:
                 rec = load_json(rp)
                 if rec.get("selection_key") != sel_key or rec.get("phase") != "B":
-                    raise SystemExit(f"STALE/CORRUPT phase B record: {rp}")
+                    raise SystemExit(f"STALE/CORRUPT phase B record: {rp}")  # noqa: TRY301
                 continue
             except SystemExit:
                 raise
@@ -1423,7 +1438,8 @@ def cmd_trace(args) -> int:
         metric = None
         for case in cfg["phase_b"]["cases"]:
             if case["dataset"] == ds and case["arm"] == arm and seed in case["seeds"] and fold in case["folds"]:
-                metric = case["metric"]; break
+                metric = case["metric"]
+                break
         if metric is None:
             for c in cfg.get("phase_b", {}).get("optional_extreme_case_diagnostics", {}).get("cases", []):
                 if c["dataset"] == ds and c["arm"] == arm and int(c["seed"]) == seed and int(c["fold"]) == fold:
@@ -1474,8 +1490,9 @@ def cmd_trace(args) -> int:
 
 def run_synthetic_oracles() -> dict:
     import numpy as np
-    from ossfs_dd.metrics import conditional_mutual_information, symmetrical_uncertainty
+
     from ossfs_dd.decisions import is_redundant, promotes_pair
+    from ossfs_dd.metrics import conditional_mutual_information, symmetrical_uncertainty
 
     results = []
     def ok(name, cond, detail=""):
@@ -1576,8 +1593,10 @@ def cmd_audit(args) -> int:
     a_recs = {p.stem: load_json(p) for p in sorted(a_dir.glob("*.json"))} if a_dir.exists() else {}
     missing_a = sorted(set(a_expected) - set(a_recs.keys()))
     extra_a = sorted(set(a_recs.keys()) - set(a_expected))
-    if missing_a: blockers.append(f"phase_a missing {len(missing_a)}")
-    if extra_a: blockers.append(f"phase_a extra {len(extra_a)}")
+    if missing_a:
+        blockers.append(f"phase_a missing {len(missing_a)}")
+    if extra_a:
+        blockers.append(f"phase_a extra {len(extra_a)}")
 
     # B coverage
     b_expected = expected_phase_b_keys(cfg)
@@ -1585,8 +1604,10 @@ def cmd_audit(args) -> int:
     b_recs = {p.stem: load_json(p) for p in sorted(b_dir.glob("*.json"))} if b_dir.exists() else {}
     missing_b = sorted(set(b_expected) - set(b_recs.keys()))
     extra_b = sorted(set(b_recs.keys()) - set(b_expected))
-    if missing_b: blockers.append(f"phase_b missing {len(missing_b)}")
-    if extra_b: blockers.append(f"phase_b extra {len(extra_b)}")
+    if missing_b:
+        blockers.append(f"phase_b missing {len(missing_b)}")
+    if extra_b:
+        blockers.append(f"phase_b extra {len(extra_b)}")
 
     # baseline linkage/hash checks for A
     for rid, rec in a_recs.items():
@@ -1718,7 +1739,10 @@ def cmd_report(args) -> int:
         sc_acc = _mean([r.get("accuracy") for r in comp])
         raw_b = _mean([r.get("baseline", {}).get("balanced_accuracy") for r in comp])
         sc_b = _mean([r.get("balanced_accuracy") for r in comp])
-        fmt = lambda x: f"{x:.4f}" if isinstance(x, float) else "NA"
+
+        def fmt(x):
+            return f"{x:.4f}" if isinstance(x, float) else "NA"
+
         a_lines.append(f"| {ds} | {len(recs)} | {len(comp)} | {len(conv)} | {fmt(raw_acc)} | {fmt(sc_acc)} | {fmt(raw_b)} | {fmt(sc_b)} |")
 
     # Phase B summary
@@ -1739,12 +1763,12 @@ Source run: `{cfg.get('source_run_id')}`
 - blockers: {len(audit.get('blockers', []))}
 
 ## Phase A — SVM conditioning (45 nominal fits)
-{"".join(chr(10)+l for l in a_lines)}
+{"".join(chr(10) + line for line in a_lines)}
 
 H1 scientific outcome (separate): {json.dumps(audit.get('H1_scientific_outcome', {}), sort_keys=True)}
 
 ## Phase B — V2 trace replays (8 nominal)
-{"".join(chr(10)+l for l in b_lines)}
+{"".join(chr(10) + line for line in b_lines)}
 
 ## Caveats
 - Overlapping folds/seeds are not independent; report aggregates as diagnostic.
