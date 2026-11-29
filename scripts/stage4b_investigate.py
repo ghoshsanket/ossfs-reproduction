@@ -152,6 +152,30 @@ def case_meta(cfg: dict, sel_key: str) -> dict:
     raise KeyError(sel_key)
 
 
+def record_is_valid_for_resume(rec: dict, phase: str, expected_key: str, cfg: dict) -> bool:
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("status") != "COMPLETED":
+        return False
+    if phase == "diagnose":
+        if rec.get("phase") != "diagnose" or rec.get("selection_key") != expected_key:
+            return False
+        if rec.get("sample_manifest_hash") and not isinstance(rec.get("sample_manifest_hash"), str):
+            return False
+        items = rec.get("items")
+        if not isinstance(items, list) or not items:
+            return False
+        return True
+    if phase == "pilot":
+        if rec.get("phase") != "pilot" or rec.get("record_key") != expected_key:
+            return False
+        ids = rec.get("selected_feature_ids")
+        if not isinstance(ids, list):
+            return False
+        return True
+    return False
+
+
 def _load_phase_ledger(rd: Path, name: str) -> dict:
     p = rd / f"{name}_ledger.json"
     if not p.exists():
@@ -532,6 +556,8 @@ def cmd_prepare(args) -> int:
                 blockers.append(f"{ds}: provenance failed")
             _add_consumed(consumed, "manifest", manifest_path(ds))
             _add_consumed(consumed, "schema", processed_dir(ds) / "schema.json")
+            _add_consumed(consumed, "processed_X", resolve(schema["X"]["path"]))
+            _add_consumed(consumed, "processed_y", resolve(schema["y"]["path"]))
         sp = splits_dir(ds) / f"seed_{meta['seed']}.json"
         op = stream_orders_dir(ds) / f"seed_{meta['seed']}.json"
         if sp.exists():
@@ -710,10 +736,12 @@ def run_one_diagnose(payload: dict) -> dict:
         conditional_permutation_null_cmi,
         encode_states_rows,
         entropy_bits,
-        global_permutation_null_mi,
-        global_permutation_null_su,
         joint_mutual_information_bits,
         namespaced_seed,
+        null_from_bank_mi,
+        null_from_bank_su,
+        permutation_bank,
+        reject_nonfinite_numeric,
         symmetrical_uncertainty_bits,
         transform_column_b1,
     )
@@ -742,18 +770,47 @@ def run_one_diagnose(payload: dict) -> dict:
         ytr = y[tr]
         train_sha = sha256_bytes(tr.tobytes())
 
+        # validation
+        if Xtr.size == 0 or ytr.size == 0:
+            raise ValueError("empty diagnostic sample")  # noqa: TRY301
+        if n_perms <= 0 or n_cperms <= 0:
+            raise ValueError("invalid permutation count")  # noqa: TRY301
+        reject_nonfinite_numeric(ytr, "y_train")
+        if np.unique(ytr).size < 2:
+            raise ValueError("constant target")  # noqa: TRY301
+        # verify against historical hashes
+        baseline_v2 = payload.get("baseline_v2") or {}
+        if baseline_v2.get("split_train_sha256") and train_sha != baseline_v2.get("split_train_sha256"):
+            raise RuntimeError("split_train_sha256 mismatch vs historical V2")  # noqa: TRY301
+        expected_sched = payload.get("expected_schedule_hash")
+        if expected_sched and expected_sched != baseline_v2.get("schedule_hash"):
+            raise RuntimeError("schedule hash mismatch in payload")  # noqa: TRY301
+
         hy = entropy_bits(ytr)
+        # case-level global permutation bank: seed depends only on case, not encoding/feature/pair/score type
+        bank_seed = namespaced_seed("stage4b", "global_permutations", ds, seed, fold)
+        gbank = permutation_bank(ytr, n_perms=n_perms, seed=bank_seed)
+        permutation_provenance = {
+            "global_bank_seed": bank_seed,
+            "global_bank_hash": gbank["bank_hash"],
+            "n_global_permutations": n_perms,
+            "n_conditional_permutations": n_cperms,
+        }
+
         items = []
 
         # random features
-        for fid in sample_case["random_features"]["feature_ids"]:
+        rf_ids = sample_case.get("random_features", {}).get("feature_ids", [])
+        if not isinstance(rf_ids, list):
+            raise ValueError("malformed sample manifest: random_features.feature_ids")  # noqa: TRY301
+        for fid in rf_ids:
             col = Xtr[:, int(fid)]
+            reject_nonfinite_numeric(col, f"feature_{fid}")
             raw_codes = encode_states_rows(col)
             b1_codes, b1_meta = transform_column_b1(col)
             for enc_name, enc_codes in [("raw", raw_codes), ("b1", b1_codes)]:
-                gseed = namespaced_seed("stage4b", ds, seed, fold, "marginal", fid, enc_name)
-                mi_null = global_permutation_null_mi(enc_codes, ytr, n_perms=n_perms, seed=gseed)
-                su_null = global_permutation_null_su(enc_codes, ytr, n_perms=n_perms, seed=gseed)
+                mi_null = null_from_bank_mi(enc_codes, ytr, gbank)
+                su_null = null_from_bank_su(enc_codes, ytr, gbank)
                 items.append({
                     "stratum": "random_features",
                     "kind": "marginal",
@@ -769,21 +826,25 @@ def run_one_diagnose(payload: dict) -> dict:
                 })
 
         def pair_items_for(stratum_name: str, pair_list: list[dict[str, Any]]) -> None:
-            for rec in pair_list:
-                pair = rec["pair"] if "pair" in rec else rec
+            for recp in pair_list:
+                pair = recp["pair"] if "pair" in recp else recp
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    raise ValueError(f"malformed pair in {stratum_name}")  # noqa: TRY301
                 a_fid, b_fid = int(pair[0]), int(pair[1])
                 a_raw = Xtr[:, a_fid]
                 b_raw = Xtr[:, b_fid]
+                reject_nonfinite_numeric(a_raw, f"feature_{a_fid}")
+                reject_nonfinite_numeric(b_raw, f"feature_{b_fid}")
                 a_b1, a_meta = transform_column_b1(a_raw)
                 b_b1, b_meta = transform_column_b1(b_raw)
                 for enc_name, a_enc, b_enc in [("raw", encode_states_rows(a_raw), encode_states_rows(b_raw)), ("b1", a_b1, b_b1)]:
-                    pair_seed_base = namespaced_seed("stage4b", ds, seed, fold, "pair", stratum_name, a_fid, b_fid, enc_name)
-                    joint_mi = joint_mutual_information_bits(a_enc, b_enc, ytr)
-                    mi_a = global_permutation_null_mi(a_enc, ytr, n_perms=n_perms, seed=pair_seed_base + 1)
-                    mi_b = global_permutation_null_mi(b_enc, ytr, n_perms=n_perms, seed=pair_seed_base + 2)
-                    mi_ab = global_permutation_null_mi(np.column_stack([a_enc, b_enc]), ytr, n_perms=n_perms, seed=pair_seed_base + 3)
-                    cmi_b_given_a = conditional_permutation_null_cmi(b_enc, ytr, a_enc, n_perms=n_cperms, seed=pair_seed_base + 4)
-                    cmi_a_given_b = conditional_permutation_null_cmi(a_enc, ytr, b_enc, n_perms=n_cperms, seed=pair_seed_base + 5)
+                    mi_a = null_from_bank_mi(a_enc, ytr, gbank)
+                    mi_b = null_from_bank_mi(b_enc, ytr, gbank)
+                    mi_ab = null_from_bank_mi(np.column_stack([a_enc, b_enc]), ytr, gbank)
+                    cseed_ba = namespaced_seed("stage4b", "cond", ds, seed, fold, stratum_name, a_fid, b_fid, enc_name, "B_given_A")
+                    cseed_ab = namespaced_seed("stage4b", "cond", ds, seed, fold, stratum_name, a_fid, b_fid, enc_name, "A_given_B")
+                    cmi_b_given_a = conditional_permutation_null_cmi(b_enc, ytr, a_enc, n_perms=n_cperms, seed=cseed_ba)
+                    cmi_a_given_b = conditional_permutation_null_cmi(a_enc, ytr, b_enc, n_perms=n_cperms, seed=cseed_ab)
                     ab_joint = np.column_stack([a_enc, b_enc])
                     items.append({
                         "stratum": stratum_name,
@@ -800,10 +861,10 @@ def run_one_diagnose(payload: dict) -> dict:
                         "joint_cardinality": int(np.unique(encode_states_rows(ab_joint)).size),
                         "a_encoding_meta": a_meta if enc_name == "b1" else {"applied": "raw"},
                         "b_encoding_meta": b_meta if enc_name == "b1" else {"applied": "raw"},
-                        "trace_meta": {k: rec.get(k) for k in ["original_type", "original_orientation", "source_entry"] if k in rec},
+                        "trace_meta": {k: recp.get(k) for k in ["original_type", "original_orientation", "source_entry"] if k in recp},
                     })
 
-        pair_items_for("random_pairs", [{"pair": p} for p in sample_case["random_pairs"]["pairs"]])
+        pair_items_for("random_pairs", [{"pair": p} for p in sample_case.get("random_pairs", {}).get("pairs", [])])
         for t in cfg["diagnose"]["traced_pair_types"]:
             pair_items_for(f"traced_{t}_pairs", sample_case.get("traced_pairs", {}).get(t, {}).get("pairs", []))
 
@@ -812,9 +873,11 @@ def run_one_diagnose(payload: dict) -> dict:
             "dataset": ds, "seed": seed, "fold": int(fold), "arm": meta["arm"],
             "status": "COMPLETED",
             "split_train_sha256": train_sha,
+            "schedule_hash": baseline_v2.get("schedule_hash"),
             "n_train": int(tr.size),
             "n_features_total": int(X.shape[1]),
             "hy_bits": hy,
+            "permutation_provenance": permutation_provenance,
             "n_items": len(items),
             "items": items,
             "sample_manifest_hash": payload.get("sample_manifest_hash"),
@@ -836,6 +899,7 @@ def cmd_diagnose(args) -> int:
     out_dir = rd / "diagnostic_records"
     out_dir.mkdir(exist_ok=True)
     ledger = _load_phase_ledger(rd, "diagnostic")
+    v2 = v2_run_dir(cfg["source_run_id"])
 
     expected = expected_case_keys(cfg)
     todo = []
@@ -844,15 +908,18 @@ def cmd_diagnose(args) -> int:
         rp = out_dir / f"{key}.json"
         if rp.exists():
             rec = load_json(rp)
-            if rec.get("selection_key") != key or rec.get("phase") != "diagnose":
-                raise SystemExit(f"CORRUPT_RECORD: {rp}")  # noqa: TRY301
+            if rec.get("selection_key") != key or rec.get("phase") != "diagnose" or rec.get("status") != "COMPLETED":
+                raise SystemExit(f"CORRUPT_OR_FAILED_RECORD: {rp}")  # noqa: TRY301
             continue
+        baseline_v2 = load_json(v2 / "selection_records" / f"{key}.json")
         todo.append({
             "selection_key": key,
             "meta": case_meta(cfg, key),
             "sample_case": c,
             "cfg": cfg,
             "sample_manifest_hash": sm_hash,
+            "baseline_v2": baseline_v2,
+            "expected_schedule_hash": baseline_v2.get("schedule_hash"),
         })
 
     ledger["status"] = "RUNNING"
@@ -879,15 +946,28 @@ def cmd_diagnose(args) -> int:
                 if isinstance(res.get("record"), dict):
                     atomic_write_json(out_dir / f"{k}.json", res["record"])
 
-    completed = sorted(p.stem for p in out_dir.glob("*.json"))
+    completed = []
+    for p in sorted(out_dir.glob("*.json")):
+        try:
+            rec = load_json(p)
+        except Exception as exc:  # noqa: BLE001
+            failures.append({"key": p.stem, "error": f"unreadable: {exc}"})
+            continue
+        if rec.get("status") == "COMPLETED" and rec.get("selection_key") == p.stem:
+            completed.append(p.stem)
+        elif rec.get("status") == "ERROR":
+            failures.append({"key": p.stem, "error": rec.get("error", "ERROR record")})
+        else:
+            failures.append({"key": p.stem, "error": f"invalid status/provenance: {rec.get('status')}"})
+    completed = sorted(set(completed))
     ledger["completed_keys"] = completed
     ledger["failed_keys"] = failures
     ledger["status"] = "COMPLETED" if not failures and all(k in completed for k in expected) else "PARTIAL_OR_FAILED"
     ledger["finished_utc"] = utcnow()
     _save_phase_ledger(rd, "diagnostic", ledger)
-    if failures:
+    if failures or ledger["status"] != "COMPLETED":
         atomic_write_json(rd / "diagnostic_failures.json", {"run_id": args.run_id, "utc": utcnow(), "failures": failures})
-        print(f"  diagnose FAILURES: {len(failures)}")
+        print(f"  diagnose INCOMPLETE/FAILED: {len(failures)} failures")
         return 1
     print(f"  diagnose completed: {len(completed)}/{len(expected)}")
     return 0
@@ -1035,8 +1115,8 @@ def cmd_pilot(args) -> int:
             rp = out_dir / f"{rec_key}.json"
             if rp.exists():
                 rec = load_json(rp)
-                if rec.get("record_key") != rec_key:
-                    raise SystemExit(f"CORRUPT_RECORD: {rp}")  # noqa: TRY301
+                if rec.get("record_key") != rec_key or rec.get("status") != "COMPLETED":
+                    raise SystemExit(f"CORRUPT_OR_FAILED_RECORD: {rp}")  # noqa: TRY301
                 continue
             todo.append({
                 "record_key": rec_key, "selection_key": sel_key, "mode": mode,
@@ -1065,15 +1145,28 @@ def cmd_pilot(args) -> int:
                 if isinstance(res.get("record"), dict):
                     atomic_write_json(out_dir / f"{k}.json", res["record"])
 
-    completed = sorted(p.stem for p in out_dir.glob("*.json"))
+    completed = []
+    for p in sorted(out_dir.glob("*.json")):
+        try:
+            rec = load_json(p)
+        except Exception as exc:  # noqa: BLE001
+            failures.append({"key": p.stem, "error": f"unreadable: {exc}"})
+            continue
+        if rec.get("status") == "COMPLETED" and rec.get("record_key") == p.stem:
+            completed.append(p.stem)
+        elif rec.get("status") == "ERROR":
+            failures.append({"key": p.stem, "error": rec.get("error", "ERROR record")})
+        else:
+            failures.append({"key": p.stem, "error": f"invalid status/provenance: {rec.get('status')}"})
+    completed = sorted(set(completed))
     ledger["completed_keys"] = completed
     ledger["failed_keys"] = failures
     ledger["status"] = "COMPLETED" if not failures and all(k in completed for k in expected) else "PARTIAL_OR_FAILED"
     ledger["finished_utc"] = utcnow()
     _save_phase_ledger(rd, "pilot", ledger)
-    if failures:
+    if failures or ledger["status"] != "COMPLETED":
         atomic_write_json(rd / "pilot_failures.json", {"run_id": args.run_id, "utc": utcnow(), "failures": failures})
-        print(f"  pilot FAILURES: {len(failures)}")
+        print(f"  pilot INCOMPLETE/FAILED: {len(failures)} failures")
         return 1
     print(f"  pilot completed: {len(completed)}/{len(expected)}")
     return 0
@@ -1081,6 +1174,35 @@ def cmd_pilot(args) -> int:
 
 # ---------------------------------------------------------------------------
 # audit
+
+def _is_finite_number(x: Any) -> bool:
+    return isinstance(x, (int, float)) and math.isfinite(float(x))
+
+
+def _check_null_summary(s: dict, expected_n: int, label: str, blockers: list[str]) -> None:
+    if not isinstance(s, dict):
+        blockers.append(f"{label}: summary not dict")
+        return
+    if s.get("n_null") != expected_n:
+        blockers.append(f"{label}: n_null mismatch {s.get('n_null')} != {expected_n}")
+    vals = s.get("null_values")
+    if not isinstance(vals, list) or len(vals) != expected_n:
+        blockers.append(f"{label}: null_values length mismatch")
+        vals = []
+    if not _is_finite_number(s.get("observed")):
+        blockers.append(f"{label}: observed not finite")
+    if vals and not all(_is_finite_number(v) for v in vals):
+        blockers.append(f"{label}: nonfinite null value")
+    if vals and _is_finite_number(s.get("observed")):
+        obs = float(s["observed"])
+        arr = [float(v) for v in vals]
+        mean = sum(arr) / len(arr)
+        if _is_finite_number(s.get("null_mean")) and abs(float(s["null_mean"]) - mean) > 1e-6:
+            blockers.append(f"{label}: null_mean mismatch")
+        excess = obs - mean
+        if _is_finite_number(s.get("signed_excess")) and abs(float(s["signed_excess"]) - excess) > 1e-6:
+            blockers.append(f"{label}: signed_excess mismatch")
+
 
 def cmd_audit(args) -> int:
     rd = run_dir(args.run_id)
@@ -1090,6 +1212,27 @@ def cmd_audit(args) -> int:
     blockers = []
     warnings = []
 
+    # preflight/evidence
+    if not (rd / "PREFLIGHT_PASS.json").exists():
+        blockers.append("PREFLIGHT_PASS.json missing")
+    for name in ("pytest", "ruff"):
+        rc = _read_exit(rd / f"{name}_preflight.exit")
+        if rc != 0:
+            blockers.append(f"{name} preflight exit not 0")
+
+    # protocol/sample manifest binding
+    sm_path = rd / "sample_manifest.json"
+    sm = {"cases": []}
+    if not sm_path.exists():
+        blockers.append("sample_manifest.json missing")
+    else:
+        sm = load_json(sm_path)
+        if sm.get("n_cases") != len(expected_case_keys(cfg)):
+            blockers.append("sample_manifest n_cases mismatch")
+        if cfg.get("config_sha256") and (rd / "SOURCE_CONFIG.yaml").exists():
+            if sha256_file(rd / "SOURCE_CONFIG.yaml") != cfg.get("config_sha256"):
+                blockers.append("SOURCE_CONFIG.yaml hash mismatch vs frozen protocol")
+
     blockers.extend(_check_stage4a_audit(s4a))
     _, case_errs = verify_case_records(cfg, v2, s4a)
     blockers.extend(case_errs)
@@ -1097,6 +1240,27 @@ def cmd_audit(args) -> int:
     blockers.extend(verify_closure_hashes(rd, "closure_hashes.json"))
     blockers.extend(verify_source_closure_hashes(v2, "V2"))
     blockers.extend(verify_source_closure_hashes(s4a, "Stage4A"))
+
+    # dataset provenance: verify matrix and label hashes
+    prov_path = rd / "dataset_provenance.json"
+    if prov_path.exists():
+        prov = load_json(prov_path)
+        from ossfs_dd_data.workspace import manifest_path, processed_dir, resolve
+        for ds, d in prov.items():
+            if d.get("manifest_status") != "EXACT_VERIFIED" or not d.get("sha256_ok"):
+                blockers.append(f"{ds}: provenance/manifest not ok")
+            try:
+                schema = load_json(processed_dir(ds) / "schema.json")
+                x_path = resolve(schema["X"]["path"])
+                y_path = resolve(schema["y"]["path"])
+                if sha256_file(x_path) != schema["X"]["sha256"]:
+                    blockers.append(f"{ds}: X hash mismatch")
+                if sha256_file(y_path) != schema["y"]["sha256"]:
+                    blockers.append(f"{ds}: y hash mismatch")
+            except Exception as exc:  # noqa: BLE001
+                blockers.append(f"{ds}: schema/label hash check failed: {exc}")
+    else:
+        blockers.append("dataset_provenance.json missing")
 
     expected_diag = expected_case_keys(cfg)
     diag_dir = rd / "diagnostic_records"
@@ -1108,37 +1272,81 @@ def cmd_audit(args) -> int:
     if extra_diag:
         blockers.append(f"diagnostic extra {len(extra_diag)}")
 
-    # basic diagnostic checks
+    sample_by_key = {c.get("selection_key"): c for c in sm.get("cases", [])}
+
     for k, rec in diag_recs.items():
         if rec.get("status") != "COMPLETED":
             blockers.append(f"diagnostic {k} status not COMPLETED")
         if rec.get("selection_key") != k:
             blockers.append(f"diagnostic {k} key mismatch")
+        sm_case = sample_by_key.get(k)
+        if sm_case is None:
+            blockers.append(f"diagnostic {k}: missing sample manifest case")
+            continue
+        # verify train/schedule hashes against V2
+        try:
+            v2r = load_json(v2 / "selection_records" / f"{k}.json")
+            if rec.get("split_train_sha256") != v2r.get("split_train_sha256"):
+                blockers.append(f"diagnostic {k}: split_train_sha256 mismatch")
+            if rec.get("schedule_hash") != v2r.get("schedule_hash"):
+                blockers.append(f"diagnostic {k}: schedule_hash mismatch")
+        except Exception as exc:  # noqa: BLE001
+            blockers.append(f"diagnostic {k}: cannot verify historical hashes: {exc}")
         items = rec.get("items", [])
         if not isinstance(items, list) or not items:
-            blockers.append(f"diagnostic {k} missing items")
-        # check null counts on a sample of items
+            blockers.append(f"diagnostic {k}: missing items")
+            continue
+
+        # validate every item
+        expected_rf = set(int(x) for x in sm_case.get("random_features", {}).get("feature_ids", []))
+        expected_rp = {tuple(int(x) for x in p) for p in sm_case.get("random_pairs", {}).get("pairs", [])}
+        expected_tp = {}
+        for t in cfg["diagnose"]["traced_pair_types"]:
+            expected_tp[t] = {tuple(int(x) for x in p["pair"]) for p in sm_case.get("traced_pairs", {}).get(t, {}).get("pairs", [])}
+        seen_marg = set()
+        seen_pair = set()
         for it in items:
             if it.get("kind") == "marginal":
+                fid = it.get("feature_id")
+                enc = it.get("encoding")
+                if fid not in expected_rf or enc not in ("raw", "b1"):
+                    blockers.append(f"diagnostic {k}: unexpected marginal item {fid}/{enc}")
+                seen_marg.add((int(fid), enc))
                 for fld in ("mi", "su"):
-                    n_null = (it.get(fld) or {}).get("n_null")
-                    if n_null != cfg["diagnose"]["global_label_permutations"]:
-                        blockers.append(f"diagnostic {k} marginal null count mismatch")
-                        break
-            if it.get("kind") == "pair":
+                    _check_null_summary(it.get(fld) or {}, cfg["diagnose"]["global_label_permutations"], f"{k}:{fid}:{enc}:{fld}", blockers)
+            elif it.get("kind") == "pair":
+                a, b, enc, stratum = it.get("a_fid"), it.get("b_fid"), it.get("encoding"), it.get("stratum")
+                pair = (int(a), int(b)) if isinstance(a, int) and isinstance(b, int) else None
+                if enc not in ("raw", "b1"):
+                    blockers.append(f"diagnostic {k}: bad encoding")
+                if stratum == "random_pairs" and pair not in expected_rp:
+                    blockers.append(f"diagnostic {k}: unexpected random pair {pair}")
+                if stratum == "traced_promotion_pairs" and pair not in expected_tp.get("promotion", set()):
+                    blockers.append(f"diagnostic {k}: unexpected traced promotion pair {pair}")
+                if stratum == "traced_redundancy_pairs" and pair not in expected_tp.get("redundancy", set()):
+                    blockers.append(f"diagnostic {k}: unexpected traced redundancy pair {pair}")
+                seen_pair.add((stratum, pair, enc))
                 for fld in ("mi_a", "mi_b", "mi_joint_ab"):
-                    n_null = (it.get(fld) or {}).get("n_null")
-                    if n_null != cfg["diagnose"]["global_label_permutations"]:
-                        blockers.append(f"diagnostic {k} pair global null count mismatch")
-                        break
+                    _check_null_summary(it.get(fld) or {}, cfg["diagnose"]["global_label_permutations"], f"{k}:{pair}:{enc}:{fld}", blockers)
                 for fld in ("cmi_b_given_a", "cmi_a_given_b"):
                     cmi = it.get(fld) or {}
                     if cmi.get("status") == "DEGENERATE_CONDITIONAL_NULL":
-                        continue
-                    if cmi.get("n_null") != cfg["diagnose"]["conditional_permutations"]:
-                        blockers.append(f"diagnostic {k} conditional null count mismatch")
-                        break
-            break  # spot check first item per record to keep audit cheap
+                        if cmi.get("n_null") != 0:
+                            blockers.append(f"diagnostic {k}:{pair}:{fld}: degenerate but n_null!=0")
+                    else:
+                        _check_null_summary(cmi, cfg["diagnose"]["conditional_permutations"], f"{k}:{pair}:{enc}:{fld}", blockers)
+        # coverage: each expected marginal/pair must have raw and b1
+        for fid in expected_rf:
+            if (fid, "raw") not in seen_marg or (fid, "b1") not in seen_marg:
+                blockers.append(f"diagnostic {k}: missing raw/B1 marginal coverage for {fid}")
+        for pair in expected_rp:
+            if ("random_pairs", pair, "raw") not in seen_pair or ("random_pairs", pair, "b1") not in seen_pair:
+                blockers.append(f"diagnostic {k}: missing raw/B1 random pair coverage for {pair}")
+        for t, pairs in expected_tp.items():
+            stratum = f"traced_{t}_pairs"
+            for pair in pairs:
+                if (stratum, pair, "raw") not in seen_pair or (stratum, pair, "b1") not in seen_pair:
+                    blockers.append(f"diagnostic {k}: missing raw/B1 traced pair coverage {t} {pair}")
 
     expected_pilot = [f"{k}__B0_raw" for k in expected_diag] + [f"{k}__B1_cardinality_q4" for k in expected_diag]
     sel_dir = rd / "selection_records"
@@ -1155,20 +1363,56 @@ def cmd_audit(args) -> int:
     for k, rec in pilot_recs.items():
         if rec.get("status") != "COMPLETED":
             blockers.append(f"pilot {k} status not COMPLETED")
+        sel_key = rec.get("selection_key")
+        try:
+            v2r = load_json(v2 / "selection_records" / f"{sel_key}.json")
+        except Exception as exc:  # noqa: BLE001
+            blockers.append(f"pilot {k}: cannot load historical V2: {exc}")
+            continue
+        if rec.get("split_train_sha256") != v2r.get("split_train_sha256"):
+            blockers.append(f"pilot {k}: split_train_sha256 mismatch")
+        if rec.get("schedule_hash") != v2r.get("schedule_hash"):
+            blockers.append(f"pilot {k}: schedule_hash mismatch")
+
+        ids = rec.get("selected_feature_ids", [])
+        if not isinstance(ids, list) or len(set(ids)) != len(ids):
+            blockers.append(f"pilot {k}: duplicate/invalid selected_feature_ids")
+            ids = []
+        nfeat = rec.get("n_features_total")
+        if any((not isinstance(i, int)) or i < 0 or (isinstance(nfeat, int) and i >= nfeat) for i in ids):
+            blockers.append(f"pilot {k}: selected ID bounds invalid")
+        if rec.get("n_selected") != len(ids):
+            blockers.append(f"pilot {k}: n_selected mismatch")
+
+        n_seen = rec.get("n_seen")
+        acc_sum = (rec.get("immediate_rejects", 0) + rec.get("direct_accepts", 0) + rec.get("deferred", 0))
+        if n_seen != acc_sum:
+            b1_accounting_failures.append(f"{k}:accounting_seen")
+        final_expected = rec.get("direct_accepts", 0) + rec.get("promoted_from_pool", 0) - rec.get("redundancy_removals", 0)
+        if rec.get("n_selected") != final_expected:
+            b1_accounting_failures.append(f"{k}:accounting_final")
+        if rec.get("finalized") is not True:
+            blockers.append(f"pilot {k}: finalized not true")
+
         if rec.get("mode") == "B0_raw":
-            if rec.get("b0_parity_ok") is not True:
+            b0p = {
+                "final_ids_equal": [int(x) for x in ids] == [int(x) for x in v2r.get("selected_feature_ids", [])],
+                "n_selected_equal": len(ids) == int(v2r.get("n_selected", -1)),
+                "n_batches_equal": int(rec.get("n_batches", -2)) == int(v2r.get("n_batches", -3)),
+                "pool_flushes_equal": int(rec.get("pool_flushes", -2)) == int(v2r.get("pool_flushes", -3)),
+                "finalized_equal": bool(rec.get("finalized")) is bool(v2r.get("finalized")),
+                "split_train_sha256_equal": rec.get("split_train_sha256") == v2r.get("split_train_sha256"),
+                "schedule_hash_equal": rec.get("schedule_hash") == v2r.get("schedule_hash"),
+            }
+            if not all(b0p.values()):
                 b0_parity_failures.append(k)
+            if rec.get("b0_parity_ok") is not True:
+                blockers.append(f"pilot {k}: saved b0_parity_ok not true")
         if rec.get("mode") == "B1_cardinality_q4":
-            ids = rec.get("selected_feature_ids", [])
-            if not isinstance(ids, list) or len(set(ids)) != len(ids):
-                b1_accounting_failures.append(f"{k}:duplicate_ids")
-            n_seen = rec.get("n_seen")
-            acc_sum = (rec.get("immediate_rejects", 0) + rec.get("direct_accepts", 0) + rec.get("deferred", 0))
-            if n_seen != acc_sum:
-                b1_accounting_failures.append(f"{k}:accounting_seen")
-            final_expected = rec.get("direct_accepts", 0) + rec.get("promoted_from_pool", 0) - rec.get("redundancy_removals", 0)
-            if rec.get("n_selected") != final_expected:
-                b1_accounting_failures.append(f"{k}:accounting_final")
+            # B1 transform count should cover visited features; at least n_seen or n_features_total depending on schedule
+            if rec.get("b1_transform_count", 0) <= 0:
+                b1_accounting_failures.append(f"{k}:missing_b1_transform_count")
+
     if b0_parity_failures:
         blockers.append(f"B0 parity failures: {len(b0_parity_failures)}")
     if b1_accounting_failures:
@@ -1207,39 +1451,113 @@ def cmd_audit(args) -> int:
 # ---------------------------------------------------------------------------
 # report
 
+def _mean(vals: list[float]) -> float | None:
+    vals2 = [float(v) for v in vals if isinstance(v, (int, float)) and math.isfinite(float(v))]
+    return sum(vals2) / len(vals2) if vals2 else None
+
+
 def cmd_report(args) -> int:
     rd = run_dir(args.run_id)
     audit_p = rd / "STAGE4B_AUDIT.json"
-    audit = load_json(audit_p) if audit_p.exists() else {"technical_pass": False, "blockers": ["audit missing"]}
+    if not audit_p.exists():
+        raise SystemExit("STAGE4B_AUDIT.json missing; run audit first")
+    audit = load_json(audit_p)
+    if audit.get("technical_pass") is not True:
+        raise SystemExit("Technical audit did not pass; report refused")
+
+    diag_dir = rd / "diagnostic_records"
     sel_dir = rd / "selection_records"
+    diag_recs = [load_json(p) for p in sorted(diag_dir.glob("*.json"))] if diag_dir.exists() else []
     pilot_recs = [load_json(p) for p in sorted(sel_dir.glob("*.json"))] if sel_dir.exists() else []
-    b0 = [r for r in pilot_recs if r.get("mode") == "B0_raw"]
-    b1 = [r for r in pilot_recs if r.get("mode") == "B1_cardinality_q4"]
-    lines = ["| selection_key | B0_n | B1_n | B0_parity_ok |",
-             "|---|---:|---:|---:|"]
-    b0_by = {r.get("selection_key"): r for r in b0}
-    b1_by = {r.get("selection_key"): r for r in b1}
+
+    # Diagnostic summaries per dataset/stratum/encoding (no pooling overlapping strata)
+    diag_rows = []
+    agg = {}
+    for rec in diag_recs:
+        ds = rec.get("dataset", "?")
+        for it in rec.get("items", []):
+            stratum = it.get("stratum", "?")
+            enc = it.get("encoding", "?")
+            key = (ds, stratum, enc)
+            a = agg.setdefault(key, {"obs_mi": [], "null_mean_mi": [], "excess_mi": [], "cmi_deg": [], "cmi_total": 0})
+            if it.get("kind") == "marginal":
+                mi = it.get("mi", {})
+                a["obs_mi"].append(mi.get("observed"))
+                a["null_mean_mi"].append(mi.get("null_mean"))
+                a["excess_mi"].append(mi.get("signed_excess"))
+            elif it.get("kind") == "pair":
+                mi = it.get("mi_joint_ab", {})
+                a["obs_mi"].append(mi.get("observed"))
+                a["null_mean_mi"].append(mi.get("null_mean"))
+                a["excess_mi"].append(mi.get("signed_excess"))
+                for fld in ("cmi_b_given_a", "cmi_a_given_b"):
+                    cmi = it.get(fld, {})
+                    a["cmi_total"] += 1
+                    if cmi.get("status") == "DEGENERATE_CONDITIONAL_NULL":
+                        a["cmi_deg"].append(1.0)
+                    else:
+                        a["cmi_deg"].append(0.0)
+    diag_lines = ["| dataset | stratum | encoding | n_items | mean_obs_MI | mean_null_MI | mean_excess_MI | cmi_degeneracy_rate |",
+                  "|---|---|---|---:|---:|---:|---:|---:|"]
+    for (ds, stratum, enc), a in sorted(agg.items()):
+        n_items = len([v for v in a["obs_mi"] if isinstance(v, (int, float))])
+        deg = _mean(a["cmi_deg"])
+
+        def fmt6(x):
+            return f"{x:.6f}" if isinstance(x, float) else "NA"
+
+        diag_lines.append(f"| {ds} | {stratum} | {enc} | {n_items} | {fmt6(_mean(a['obs_mi']))} | {fmt6(_mean(a['null_mean_mi']))} | {fmt6(_mean(a['excess_mi']))} | {fmt6(deg)} |")
+
+    # Pilot summary
+    b0_by = {r.get("selection_key"): r for r in pilot_recs if r.get("mode") == "B0_raw"}
+    b1_by = {r.get("selection_key"): r for r in pilot_recs if r.get("mode") == "B1_cardinality_q4"}
+    pilot_lines = ["| selection_key | B0_n | B1_n | B0_parity | B0_direct | B0_prom | B0_rem | B0_prom_frac | B1_direct | B1_prom | B1_rem | B1_prom_frac | overlap_jaccard | B0_sec | B1_sec |",
+                   "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for k in sorted(set(b0_by) | set(b1_by)):
         r0 = b0_by.get(k, {})
         r1 = b1_by.get(k, {})
-        lines.append(f"| {k} | {r0.get('n_selected')} | {r1.get('n_selected')} | {r0.get('b0_parity_ok')} |")
+        s0 = set(r0.get("selected_feature_ids", []) or [])
+        s1 = set(r1.get("selected_feature_ids", []) or [])
+        jacc = (len(s0 & s1) / len(s0 | s1)) if (s0 | s1) else None
+        def frac(r):
+            den = (r.get("direct_accepts", 0) + r.get("promoted_from_pool", 0))
+            return (r.get("promoted_from_pool", 0) / den) if den else None
+
+        def fmt4(x):
+            return f"{x:.4f}" if isinstance(x, float) else "NA"
+
+        pilot_lines.append(
+            f"| {k} | {r0.get('n_selected')} | {r1.get('n_selected')} | {r0.get('b0_parity_ok')} | "
+            f"{r0.get('direct_accepts')} | {r0.get('promoted_from_pool')} | {r0.get('redundancy_removals')} | {fmt4(frac(r0))} | "
+            f"{r1.get('direct_accepts')} | {r1.get('promoted_from_pool')} | {r1.get('redundancy_removals')} | {fmt4(frac(r1))} | "
+            f"{fmt4(jacc)} | {fmt4(r0.get('replay_seconds'))} | {fmt4(r1.get('replay_seconds'))} |"
+        )
 
     report = f"""# Stage 4B MI Bias / Cardinality Pilot Report
 
 Run `{args.run_id}` · {utcnow()}
 
-**EXPLORATORY / POST-HOC.** Not an independent preregistration. No bias-elimination, predictive-improvement, or novel-algorithm-superiority claim.
+**EXPLORATORY / POST-HOC.** Not an independent preregistration. No bias-elimination, predictive-improvement, or novel-algorithm-superiority claim. No accuracy measured.
 
 ## Technical audit
 - technical_pass: **{audit.get('technical_pass')}**
 - blockers: {len(audit.get('blockers', []))}
 
+## Diagnostic summaries (strata reported separately; no pooling overlapping strata)
+{"".join(chr(10) + line for line in diag_lines)}
+
+## H1/H2/H3 (descriptive, separate from technical PASS)
+- H1: Compare ARCENE vs DEXTER observed/null/excess MI by stratum and encoding above; no causal/significance claim.
+- H2: Compare raw vs B1 mean null MI and signed excess by stratum/encoding; paired descriptive only.
+- H3: Compare B0/B1 selection counts, promotion fractions, redundancy removals, and overlap below; smaller count is not proof of better selection.
+
 ## Pilot summary (B0 raw parity vs B1 cardinality q4)
-{"".join(chr(10) + l for l in lines)}
+{"".join(chr(10) + line for line in pilot_lines)}
 
 ## Caveats
 - Fixed eight already-viewed cases; coarse 32 permutations; trace selection bias possible.
 - Quantile binning may lose information; no test accuracy measured.
+- Conditional null degeneracy is reported, not interpreted as independence/dependence evidence.
 - Legacy asymmetry remains; B1 is a cardinality-controlled diagnostic pilot, not a corrected decision-rule claim.
 - P2/P3/P5/P6/P7 remain open. Next stage 4C only after reviewing this evidence.
 """

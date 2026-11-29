@@ -49,6 +49,16 @@ def encode_states_rows(x: Any) -> np.ndarray:
     raise ValueError(f"unsupported ndim for state encoding: {arr.ndim}")
 
 
+def reject_nonfinite_numeric(x: Any, name: str = "array") -> np.ndarray:
+    arr = np.asarray(x)
+    if arr.size == 0:
+        raise ValueError(f"empty {name}")
+    if np.issubdtype(arr.dtype, np.number) and not np.issubdtype(arr.dtype, np.bool_):
+        if not np.all(np.isfinite(arr.astype(np.float64, copy=False))):
+            raise ValueError(f"nonfinite numeric values in {name}")
+    return arr
+
+
 def validate_same_n(*arrays: Any) -> int:
     ns = []
     for a in arrays:
@@ -79,11 +89,14 @@ def _entropy_from_codes(codes: np.ndarray) -> float:
 
 
 def entropy_bits(x: Any) -> float:
+    reject_nonfinite_numeric(x, "x")
     validate_same_n(x)
     return _entropy_from_codes(encode_states_rows(x))
 
 
 def mutual_information_bits(x: Any, y: Any) -> float:
+    reject_nonfinite_numeric(x, "x")
+    reject_nonfinite_numeric(y, "y")
     n = validate_same_n(x, y)
     x_codes = encode_states_rows(x)
     y_codes = encode_states_rows(y)
@@ -122,6 +135,9 @@ def joint_mutual_information_bits(a: Any, b: Any, y: Any) -> float:
 
 def conditional_mutual_information_bits(a: Any, y: Any, given: Any) -> float:
     """I(A;Y|Given) in bits using chain rule: I(A,Given;Y) - I(Given;Y)."""
+    reject_nonfinite_numeric(a, "a")
+    reject_nonfinite_numeric(y, "y")
+    reject_nonfinite_numeric(given, "given")
     validate_same_n(a, y, given)
     joint_ag = np.column_stack([encode_states_rows(a), encode_states_rows(given)])
     mi_joint = mutual_information_bits(joint_ag, y)
@@ -218,6 +234,54 @@ def transform_column_b1(col: Any) -> tuple[np.ndarray, dict[str, Any]]:
 
 def _perm_rng(seed: int) -> np.random.Generator:
     return np.random.default_rng(np.random.PCG64(np.uint64(seed & 0xFFFFFFFFFFFFFFFF)))
+
+
+def permutation_bank(y: Any, *, n_perms: int, seed: int) -> dict[str, Any]:
+    n = validate_same_n(y)
+    if int(n_perms) < 0:
+        raise ValueError("invalid permutation count")
+    y_codes = encode_states_rows(y)
+    rng = _perm_rng(int(seed))
+    perms = []
+    for _ in range(int(n_perms)):
+        perms.append(rng.permutation(y_codes).astype(np.int64, copy=False))
+    bank = {
+        "seed": int(seed),
+        "n_perms": int(n_perms),
+        "n_samples": int(n),
+        "y_codes_hash": sha256_bytes(np.asarray(y_codes, dtype=np.int64).tobytes()),
+        "permutations": perms,
+    }
+    bank["bank_hash"] = sha256_bytes(
+        b"".join(np.asarray(p, dtype=np.int64).tobytes() for p in perms)
+    )
+    return bank
+
+
+def null_from_bank_mi(x: Any, y: Any, bank: dict[str, Any]) -> dict[str, Any]:
+    n = validate_same_n(x, y)
+    y_codes = encode_states_rows(y)
+    if sha256_bytes(np.asarray(y_codes, dtype=np.int64).tobytes()) != bank.get("y_codes_hash"):
+        raise ValueError("permutation bank y hash mismatch")
+    obs = mutual_information_bits(x, y_codes)
+    nulls = [mutual_information_bits(x, yp) for yp in bank.get("permutations", [])]
+    out = summarize_null(obs, nulls, n=n)
+    out["permutation_bank_seed"] = bank.get("seed")
+    out["permutation_bank_hash"] = bank.get("bank_hash")
+    return out
+
+
+def null_from_bank_su(x: Any, y: Any, bank: dict[str, Any]) -> dict[str, Any]:
+    n = validate_same_n(x, y)
+    y_codes = encode_states_rows(y)
+    if sha256_bytes(np.asarray(y_codes, dtype=np.int64).tobytes()) != bank.get("y_codes_hash"):
+        raise ValueError("permutation bank y hash mismatch")
+    obs = symmetrical_uncertainty_bits(x, y_codes)
+    nulls = [symmetrical_uncertainty_bits(x, yp) for yp in bank.get("permutations", [])]
+    out = summarize_null(obs, nulls, n=n)
+    out["permutation_bank_seed"] = bank.get("seed")
+    out["permutation_bank_hash"] = bank.get("bank_hash")
+    return out
 
 
 def global_permutation_null_mi(x: Any, y: Any, *, n_perms: int, seed: int) -> dict[str, Any]:

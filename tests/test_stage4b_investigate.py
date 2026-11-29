@@ -117,12 +117,25 @@ def test_quantile_binning_semantics():
     assert meta["actual_occupied_bins"] == 4
     assert np.array_equal(enc, mb.encode_states_rows(col))
 
+    # 8-state preservation boundary
+    col8 = np.repeat(np.arange(1, 9), 2)
+    enc8, meta8 = mb.transform_column_b1(col8)
+    assert meta8["applied"] == "identity_preserve_low_cardinality"
+    assert meta8["actual_occupied_bins"] == 8
+
+    # 9-state quantile-binning boundary
+    col9 = np.repeat(np.arange(1, 10), 2)
+    enc9, meta9 = mb.transform_column_b1(col9)
+    assert meta9["applied"] == "quantile_inverted_cdf_searchsorted_left"
+    assert meta9["actual_occupied_bins"] <= 4
+
     # >8 unique, max 4 bins, ties stay together
-    col2 = np.array([1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6])
+    col2 = np.repeat(np.arange(1, 11), 2)
     enc2, meta2 = mb.transform_column_b1(col2)
     assert meta2["actual_occupied_bins"] <= 4
     # equal values same bin
     assert enc2[0] == enc2[1]
+    assert enc2[2] == enc2[3]
     # no target dependence (same column same result)
     enc2b, _ = mb.transform_column_b1(col2.copy())
     assert np.array_equal(enc2, enc2b)
@@ -227,3 +240,43 @@ def test_source_layout_fixture_and_negative_hash(tmp_path):
     (s4a / "phase_b_records" / f"{sel_key}.json").write_text(json.dumps(bad), encoding="utf-8")
     _, errs2 = mod.verify_case_records(cfg, v2, s4a)
     assert errs2
+
+
+def test_nonfinite_rejection_and_paired_global_nulls():
+    mb = _load_mi_bias()
+    y = np.array([0, 1, 0, 1])
+    with pytest.raises(ValueError):
+        mb.mutual_information_bits(np.array([1.0, np.nan, 2.0, 3.0]), y)
+    with pytest.raises(ValueError):
+        mb.mutual_information_bits(np.array([1.0, np.inf, 2.0, 3.0]), y)
+    with pytest.raises(ValueError):
+        mb.joint_mutual_information_bits(np.array([1.0, np.nan, 2.0, 3.0]), np.array([1, 2, 3, 4]), y)
+    with pytest.raises(ValueError):
+        mb.conditional_mutual_information_bits(np.array([1, 2, 3, 4]), y, np.array([1.0, np.inf, 2.0, 3.0]))
+
+    # identical categorical encodings must produce identical observed and null arrays
+    x = np.array([10, 10, 20, 20, 30, 30, 40, 40])
+    y2 = np.array([0, 1, 0, 1, 0, 1, 0, 1])
+    enc_a, _ = mb.transform_column_b1(x.copy())
+    enc_b, _ = mb.transform_column_b1(x.copy())
+    bank = mb.permutation_bank(y2, n_perms=8, seed=12345)
+    mi_a = mb.null_from_bank_mi(enc_a, y2, bank)
+    mi_b = mb.null_from_bank_mi(enc_b, y2, bank)
+    assert mi_a["observed"] == mi_b["observed"]
+    assert mi_a["null_values"] == mi_b["null_values"]
+    su_a = mb.null_from_bank_su(enc_a, y2, bank)
+    su_b = mb.null_from_bank_su(enc_b, y2, bank)
+    assert su_a["observed"] == su_b["observed"]
+    assert su_a["null_values"] == su_b["null_values"]
+
+
+def test_negative_resume_and_manifest_guards(tmp_path):
+    mod = _load_script_module()
+    cfg = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
+    cfg["workload"]["exact_cases"] = [{"dataset": "ARCENE", "arm": "D2_V2", "metric": "discrete_information", "seeds": [11], "folds": [0]}]
+    # failed/error record should not be treated as completed
+    rec = {"schema": mod.SCHEMA, "phase": "diagnose", "selection_key": "ARCENE_seed11_fold0__D2_V2", "status": "ERROR"}
+    p = tmp_path / "ARCENE_seed11_fold0__D2_V2.json"
+    p.write_text(json.dumps(rec), encoding="utf-8")
+    assert mod.record_is_valid_for_resume(rec, "diagnose", "ARCENE_seed11_fold0__D2_V2", cfg) is False
+
