@@ -33,20 +33,27 @@ def _as_1d(x: Any) -> np.ndarray:
 
 
 def encode_states_1d(x: Any) -> np.ndarray:
-    arr = _as_1d(x)
+    arr = reject_nonfinite_numeric(x, "states")
+    if arr.ndim != 1:
+        raise ValueError("expected 1D scalar states")
     _, inv = np.unique(arr, return_inverse=True)
     return np.asarray(inv, dtype=np.int64).reshape(-1)
 
 
 def encode_states_rows(x: Any) -> np.ndarray:
-    """Encode observations row-wise. 1D -> scalar states, 2D -> unique rows."""
-    arr = np.asarray(x)
+    arr = reject_nonfinite_numeric(x, "states")
     if arr.ndim == 1:
         return encode_states_1d(arr)
     if arr.ndim == 2:
-        _, inv = np.unique(arr, axis=0, return_inverse=True)
-        return np.asarray(inv, dtype=np.int64).reshape(-1)
-    raise ValueError(f"unsupported ndim for state encoding: {arr.ndim}")
+        _, inv = np.unique(
+            arr, axis=0, return_inverse=True
+        )
+        return np.asarray(
+            inv, dtype=np.int64
+        ).reshape(-1)
+    raise ValueError(
+        f"unsupported ndim for state encoding: {arr.ndim}"
+    )
 
 
 def reject_nonfinite_numeric(x: Any, name: str = "array") -> np.ndarray:

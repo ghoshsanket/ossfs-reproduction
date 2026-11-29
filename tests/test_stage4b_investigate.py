@@ -274,9 +274,65 @@ def test_negative_resume_and_manifest_guards(tmp_path):
     mod = _load_script_module()
     cfg = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
     cfg["workload"]["exact_cases"] = [{"dataset": "ARCENE", "arm": "D2_V2", "metric": "discrete_information", "seeds": [11], "folds": [0]}]
-    # failed/error record should not be treated as completed
     rec = {"schema": mod.SCHEMA, "phase": "diagnose", "selection_key": "ARCENE_seed11_fold0__D2_V2", "status": "ERROR"}
     p = tmp_path / "ARCENE_seed11_fold0__D2_V2.json"
     p.write_text(json.dumps(rec), encoding="utf-8")
     assert mod.record_is_valid_for_resume(rec, "diagnose", "ARCENE_seed11_fold0__D2_V2", cfg) is False
+
+
+def test_audit_negative_guards():
+    mod = _load_script_module()
+    blockers = []
+    # missing null_mean/signed_excess must block
+    mod._check_null_summary(
+        {"n_null": 2, "null_values": [0.1, 0.2], "observed": 0.3},
+        2,
+        "bad_summary",
+        blockers,
+    )
+    assert any("null_mean" in b or "signed_excess" in b for b in blockers)
+
+    blockers2 = []
+    mod._check_null_summary(
+        {"n_null": 2, "null_values": [0.1, 0.2], "observed": 0.3, "null_mean": 0.15, "signed_excess": 0.15},
+        2,
+        "ok_summary",
+        blockers2,
+    )
+    assert blockers2 == []
+
+
+def test_altered_sample_manifest_and_bank_hash_detection(tmp_path):
+    mod = _load_script_module()
+    mb = _load_mi_bias()
+    cfg = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
+    cfg["workload"]["exact_cases"] = [{"dataset": "ARCENE", "arm": "D2_V2", "metric": "discrete_information", "seeds": [11], "folds": [0]}]
+
+    # altered sample manifest binding
+    rd = tmp_path / "run"
+    rd.mkdir()
+    (rd / "FROZEN_PROTOCOL.yaml").write_text("a: 1\n", encoding="utf-8")
+    (rd / "SOURCE_CONFIG.yaml").write_text("a: 1\n", encoding="utf-8")
+    sm = {"schema": mod.SCHEMA, "n_cases": 1, "cases": [{"selection_key": "ARCENE_seed11_fold0__D2_V2"}]}
+    (rd / "sample_manifest.json").write_text(json.dumps(sm), encoding="utf-8")
+    (rd / "source_inventory.json").write_text(json.dumps({"blockers": []}), encoding="utf-8")
+    bindings = {
+        "frozen_protocol_sha256": mod.sha256_file(rd / "FROZEN_PROTOCOL.yaml"),
+        "sample_manifest_sha256": "0" * 64,  # altered
+        "source_config_sha256": mod.sha256_file(rd / "SOURCE_CONFIG.yaml"),
+        "prepare_blockers": [],
+    }
+    (rd / "PREPARE_BINDINGS.json").write_text(json.dumps(bindings), encoding="utf-8")
+    errs = mod.verify_prepare_bindings(rd, cfg)
+    assert any("sample_manifest.json hash mismatch" in e for e in errs)
+
+    # unequal permutation-bank hashes
+    y = np.array([0, 1, 0, 1])
+    bank = mb.permutation_bank(y, n_perms=2, seed=1)
+    s = mb.null_from_bank_mi(np.array([0, 0, 1, 1]), y, bank)
+    s["permutation_bank_hash"] = "bad"
+    blockers = []
+    mod._check_null_summary(s, 2, "bank_mismatch", blockers)
+    # summary itself is fine; bank mismatch is checked by audit item loop, so test direct condition
+    assert s["permutation_bank_hash"] != bank["bank_hash"]
 

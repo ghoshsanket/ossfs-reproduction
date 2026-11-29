@@ -277,6 +277,50 @@ def verify_source_closure_hashes(src_dir: Path, label: str) -> list[str]:
     return errs
 
 
+def verify_prepare_bindings(rd: Path, cfg: dict) -> list[str]:
+    errs = []
+    p = rd / "PREPARE_BINDINGS.json"
+    if not p.exists():
+        return ["PREPARE_BINDINGS.json missing"]
+    try:
+        b = load_json(p)
+    except Exception as exc:  # noqa: BLE001
+        return [f"PREPARE_BINDINGS.json unreadable: {exc}"]
+    for name, key in [("FROZEN_PROTOCOL.yaml", "frozen_protocol_sha256"), ("sample_manifest.json", "sample_manifest_sha256"), ("SOURCE_CONFIG.yaml", "source_config_sha256")]:
+        fp = rd / name
+        expected = b.get(key)
+        if not fp.exists():
+            errs.append(f"{name} missing for binding check")
+        elif not isinstance(expected, str) or sha256_file(fp) != expected:
+            errs.append(f"{name} hash mismatch vs PREPARE_BINDINGS")
+    prep_blockers = b.get("prepare_blockers", [])
+    if prep_blockers:
+        errs.append(f"prepare-time blockers present: {len(prep_blockers)}")
+    # source inventory blockers
+    inv_p = rd / "source_inventory.json"
+    if inv_p.exists():
+        try:
+            inv = load_json(inv_p)
+            if inv.get("blockers"):
+                errs.append(f"source_inventory blockers present: {len(inv.get('blockers'))}")
+        except Exception as exc:  # noqa: BLE001
+            errs.append(f"source_inventory unreadable: {exc}")
+    else:
+        errs.append("source_inventory.json missing")
+    # deterministic sample content check ignoring volatile timestamps
+    sm_p = rd / "sample_manifest.json"
+    if sm_p.exists():
+        try:
+            sm = load_json(sm_p)
+            expected_keys = set(expected_case_keys(cfg))
+            got_keys = {c.get("selection_key") for c in sm.get("cases", [])}
+            if got_keys != expected_keys:
+                errs.append("sample_manifest case keys mismatch vs expected workload")
+        except Exception as exc:  # noqa: BLE001
+            errs.append(f"sample_manifest check failed: {exc}")
+    return errs
+
+
 def _check_stage4a_audit(s4a: Path) -> list[str]:
     errs = []
     p = s4a / "STAGE4A_AUDIT.json"
@@ -618,6 +662,13 @@ def cmd_prepare(args) -> int:
         "v2_dir": str(v2), "stage4a_dir": str(s4a),
         "blockers": blockers,
     })
+    write_once(rd / "PREPARE_BINDINGS.json", {
+        "schema": SCHEMA, "run_id": args.run_id, "utc": utcnow(),
+        "frozen_protocol_sha256": sha256_file(rd / "FROZEN_PROTOCOL.yaml"),
+        "sample_manifest_sha256": sha256_file(rd / "sample_manifest.json"),
+        "source_config_sha256": sha256_file(rd / "SOURCE_CONFIG.yaml"),
+        "prepare_blockers": list(blockers),
+    })
     write_once(rd / "diagnostic_ledger.json", {
         "schema": SCHEMA, "phase": "diagnose", "run_id": args.run_id, "utc": utcnow(),
         "status": "PENDING", "expected_keys": diag_keys, "completed_keys": [], "failed_keys": [],
@@ -675,6 +726,7 @@ def cmd_preflight(args) -> int:
     blockers.extend(verify_closure_hashes(rd, "closure_hashes.json"))
     blockers.extend(verify_source_closure_hashes(v2, "V2"))
     blockers.extend(verify_source_closure_hashes(s4a, "Stage4A"))
+    blockers.extend(verify_prepare_bindings(rd, cfg))
 
     sm = rd / "sample_manifest.json"
     if not sm.exists():
@@ -736,13 +788,11 @@ def run_one_diagnose(payload: dict) -> dict:
         conditional_permutation_null_cmi,
         encode_states_rows,
         entropy_bits,
-        joint_mutual_information_bits,
         namespaced_seed,
         null_from_bank_mi,
         null_from_bank_su,
         permutation_bank,
         reject_nonfinite_numeric,
-        symmetrical_uncertainty_bits,
         transform_column_b1,
     )
 
@@ -782,9 +832,14 @@ def run_one_diagnose(payload: dict) -> dict:
         baseline_v2 = payload.get("baseline_v2") or {}
         if baseline_v2.get("split_train_sha256") and train_sha != baseline_v2.get("split_train_sha256"):
             raise RuntimeError("split_train_sha256 mismatch vs historical V2")  # noqa: TRY301
-        expected_sched = payload.get("expected_schedule_hash")
-        if expected_sched and expected_sched != baseline_v2.get("schedule_hash"):
-            raise RuntimeError("schedule hash mismatch in payload")  # noqa: TRY301
+        from ossfs_dd_data.workspace import stream_orders_dir
+        from ossfs_dd_stage3d.scheduler import make_schedule
+        order = np.asarray(load_json(stream_orders_dir(ds) / f"seed_{seed}.json")["arrival_order"], dtype=np.int64)
+        sched = make_schedule(order, ds, seed, fold)
+        sched_hash = sched["hashes"]["flattened_order_sha256"]
+        expected_sched = payload.get("expected_schedule_hash") or baseline_v2.get("schedule_hash")
+        if expected_sched and sched_hash != expected_sched:
+            raise RuntimeError("schedule_hash mismatch vs historical V2")  # noqa: TRY301
 
         hy = entropy_bits(ytr)
         # case-level global permutation bank: seed depends only on case, not encoding/feature/pair/score type
@@ -908,7 +963,16 @@ def cmd_diagnose(args) -> int:
         rp = out_dir / f"{key}.json"
         if rp.exists():
             rec = load_json(rp)
-            if rec.get("selection_key") != key or rec.get("phase") != "diagnose" or rec.get("status") != "COMPLETED":
+            baseline_v2 = load_json(v2 / "selection_records" / f"{key}.json")
+            if (
+                rec.get("selection_key") != key
+                or rec.get("phase") != "diagnose"
+                or rec.get("status") != "COMPLETED"
+                or rec.get("sample_manifest_hash") != sm_hash
+                or rec.get("split_train_sha256") != baseline_v2.get("split_train_sha256")
+                or rec.get("schedule_hash") != baseline_v2.get("schedule_hash")
+                or not isinstance(rec.get("permutation_provenance"), dict)
+            ):
                 raise SystemExit(f"CORRUPT_OR_FAILED_RECORD: {rp}")  # noqa: TRY301
             continue
         baseline_v2 = load_json(v2 / "selection_records" / f"{key}.json")
@@ -1040,6 +1104,10 @@ def run_one_pilot(payload: dict) -> dict:
 
         final_ids = [int(v) for v in bs.candidates.feature_ids()]
         method_version = "batch_score_shared_v2" if mode == "B0_raw" else "batch_score_shared_v2_cardinality_q4_v1"
+        selector_warnings = list(getattr(bs, "warnings", []) or [])
+        score_clamped_nonfinite = int(getattr(bs.state, "score_clamped_nonfinite", 0))
+        if score_clamped_nonfinite != 0 or any("score failed" in str(w).lower() or "nonfinite" in str(w).lower() for w in selector_warnings):
+            raise RuntimeError(f"selector warnings/nonfinite scores: {selector_warnings[:3]} score_clamped_nonfinite={score_clamped_nonfinite}")  # noqa: TRY301
         rec = {
             "schema": SCHEMA, "phase": "pilot", "record_key": rec_key,
             "selection_key": sel_key, "mode": mode,
@@ -1061,6 +1129,8 @@ def run_one_pilot(payload: dict) -> dict:
             "promoted_from_pool": int(bs.state.promoted_from_pool),
             "redundancy_removals": int(bs.state.redundancy_removals),
             "n_seen": int(bs.state.arrival_count),
+            "selector_warnings": selector_warnings,
+            "score_clamped_nonfinite": score_clamped_nonfinite,
             "replay_seconds": round(elapsed, 6),
             "b1_transform_count": b1_transform_count if mode == "B1_cardinality_q4" else 0,
             "b1_occupied_bins_histogram": {str(k): int(v) for k, v in zip(*np.unique(np.asarray(b1_occupied_bins, dtype=int), return_counts=True))} if b1_occupied_bins else {},
@@ -1115,7 +1185,14 @@ def cmd_pilot(args) -> int:
             rp = out_dir / f"{rec_key}.json"
             if rp.exists():
                 rec = load_json(rp)
-                if rec.get("record_key") != rec_key or rec.get("status") != "COMPLETED":
+                if (
+                    rec.get("record_key") != rec_key
+                    or rec.get("selection_key") != sel_key
+                    or rec.get("mode") != mode
+                    or rec.get("status") != "COMPLETED"
+                    or rec.get("split_train_sha256") != baseline_v2.get("split_train_sha256")
+                    or rec.get("schedule_hash") != baseline_v2.get("schedule_hash")
+                ):
                     raise SystemExit(f"CORRUPT_OR_FAILED_RECORD: {rp}")  # noqa: TRY301
                 continue
             todo.append({
@@ -1191,16 +1268,20 @@ def _check_null_summary(s: dict, expected_n: int, label: str, blockers: list[str
         vals = []
     if not _is_finite_number(s.get("observed")):
         blockers.append(f"{label}: observed not finite")
+    if not _is_finite_number(s.get("null_mean")):
+        blockers.append(f"{label}: null_mean missing/nonfinite")
+    if not _is_finite_number(s.get("signed_excess")):
+        blockers.append(f"{label}: signed_excess missing/nonfinite")
     if vals and not all(_is_finite_number(v) for v in vals):
         blockers.append(f"{label}: nonfinite null value")
-    if vals and _is_finite_number(s.get("observed")):
+    if vals and _is_finite_number(s.get("observed")) and _is_finite_number(s.get("null_mean")) and _is_finite_number(s.get("signed_excess")):
         obs = float(s["observed"])
         arr = [float(v) for v in vals]
         mean = sum(arr) / len(arr)
-        if _is_finite_number(s.get("null_mean")) and abs(float(s["null_mean"]) - mean) > 1e-6:
+        if abs(float(s["null_mean"]) - mean) > 1e-6:
             blockers.append(f"{label}: null_mean mismatch")
         excess = obs - mean
-        if _is_finite_number(s.get("signed_excess")) and abs(float(s["signed_excess"]) - excess) > 1e-6:
+        if abs(float(s["signed_excess"]) - excess) > 1e-6:
             blockers.append(f"{label}: signed_excess mismatch")
 
 
@@ -1240,6 +1321,7 @@ def cmd_audit(args) -> int:
     blockers.extend(verify_closure_hashes(rd, "closure_hashes.json"))
     blockers.extend(verify_source_closure_hashes(v2, "V2"))
     blockers.extend(verify_source_closure_hashes(s4a, "Stage4A"))
+    blockers.extend(verify_prepare_bindings(rd, cfg))
 
     # dataset provenance: verify matrix and label hashes
     prov_path = rd / "dataset_provenance.json"
@@ -1305,20 +1387,39 @@ def cmd_audit(args) -> int:
             expected_tp[t] = {tuple(int(x) for x in p["pair"]) for p in sm_case.get("traced_pairs", {}).get(t, {}).get("pairs", [])}
         seen_marg = set()
         seen_pair = set()
+        seen_idents = set()
+        prov = rec.get("permutation_provenance", {})
+        bank_seed = prov.get("global_bank_seed")
+        bank_hash = prov.get("global_bank_hash")
         for it in items:
             if it.get("kind") == "marginal":
                 fid = it.get("feature_id")
                 enc = it.get("encoding")
+                ident = ("marginal", it.get("stratum"), int(fid) if isinstance(fid, int) else fid, enc)
+                if ident in seen_idents:
+                    blockers.append(f"diagnostic {k}: duplicate identity {ident}")
+                seen_idents.add(ident)
+                if it.get("stratum") != "random_features":
+                    blockers.append(f"diagnostic {k}: unexpected stratum for marginal {it.get('stratum')}")
                 if fid not in expected_rf or enc not in ("raw", "b1"):
                     blockers.append(f"diagnostic {k}: unexpected marginal item {fid}/{enc}")
                 seen_marg.add((int(fid), enc))
                 for fld in ("mi", "su"):
-                    _check_null_summary(it.get(fld) or {}, cfg["diagnose"]["global_label_permutations"], f"{k}:{fid}:{enc}:{fld}", blockers)
+                    s = it.get(fld) or {}
+                    _check_null_summary(s, cfg["diagnose"]["global_label_permutations"], f"{k}:{fid}:{enc}:{fld}", blockers)
+                    if s.get("permutation_bank_seed") != bank_seed or s.get("permutation_bank_hash") != bank_hash:
+                        blockers.append(f"diagnostic {k}:{fid}:{enc}:{fld}: bank provenance mismatch")
             elif it.get("kind") == "pair":
                 a, b, enc, stratum = it.get("a_fid"), it.get("b_fid"), it.get("encoding"), it.get("stratum")
                 pair = (int(a), int(b)) if isinstance(a, int) and isinstance(b, int) else None
+                ident = ("pair", stratum, pair, enc)
+                if ident in seen_idents:
+                    blockers.append(f"diagnostic {k}: duplicate identity {ident}")
+                seen_idents.add(ident)
                 if enc not in ("raw", "b1"):
                     blockers.append(f"diagnostic {k}: bad encoding")
+                if stratum not in ("random_pairs", "traced_promotion_pairs", "traced_redundancy_pairs"):
+                    blockers.append(f"diagnostic {k}: unexpected pair stratum {stratum}")
                 if stratum == "random_pairs" and pair not in expected_rp:
                     blockers.append(f"diagnostic {k}: unexpected random pair {pair}")
                 if stratum == "traced_promotion_pairs" and pair not in expected_tp.get("promotion", set()):
@@ -1327,7 +1428,10 @@ def cmd_audit(args) -> int:
                     blockers.append(f"diagnostic {k}: unexpected traced redundancy pair {pair}")
                 seen_pair.add((stratum, pair, enc))
                 for fld in ("mi_a", "mi_b", "mi_joint_ab"):
-                    _check_null_summary(it.get(fld) or {}, cfg["diagnose"]["global_label_permutations"], f"{k}:{pair}:{enc}:{fld}", blockers)
+                    s = it.get(fld) or {}
+                    _check_null_summary(s, cfg["diagnose"]["global_label_permutations"], f"{k}:{pair}:{enc}:{fld}", blockers)
+                    if s.get("permutation_bank_seed") != bank_seed or s.get("permutation_bank_hash") != bank_hash:
+                        blockers.append(f"diagnostic {k}:{pair}:{enc}:{fld}: bank provenance mismatch")
                 for fld in ("cmi_b_given_a", "cmi_a_given_b"):
                     cmi = it.get(fld) or {}
                     if cmi.get("status") == "DEGENERATE_CONDITIONAL_NULL":
@@ -1335,6 +1439,8 @@ def cmd_audit(args) -> int:
                             blockers.append(f"diagnostic {k}:{pair}:{fld}: degenerate but n_null!=0")
                     else:
                         _check_null_summary(cmi, cfg["diagnose"]["conditional_permutations"], f"{k}:{pair}:{enc}:{fld}", blockers)
+            else:
+                blockers.append(f"diagnostic {k}: unexpected item kind {it.get('kind')}")
         # coverage: each expected marginal/pair must have raw and b1
         for fid in expected_rf:
             if (fid, "raw") not in seen_marg or (fid, "b1") not in seen_marg:
@@ -1347,6 +1453,9 @@ def cmd_audit(args) -> int:
             for pair in pairs:
                 if (stratum, pair, "raw") not in seen_pair or (stratum, pair, "b1") not in seen_pair:
                     blockers.append(f"diagnostic {k}: missing raw/B1 traced pair coverage {t} {pair}")
+        expected_item_count = (len(expected_rf) * 2) + (len(expected_rp) * 2) + sum(len(p) * 2 for p in expected_tp.values())
+        if len(items) != expected_item_count:
+            blockers.append(f"diagnostic {k}: item count mismatch {len(items)} != {expected_item_count}")
 
     expected_pilot = [f"{k}__B0_raw" for k in expected_diag] + [f"{k}__B1_cardinality_q4" for k in expected_diag]
     sel_dir = rd / "selection_records"
@@ -1379,12 +1488,15 @@ def cmd_audit(args) -> int:
             blockers.append(f"pilot {k}: duplicate/invalid selected_feature_ids")
             ids = []
         nfeat = rec.get("n_features_total")
+        hist_nfeat = int(v2r.get("n_features_total", nfeat if isinstance(nfeat, int) else -1))
         if any((not isinstance(i, int)) or i < 0 or (isinstance(nfeat, int) and i >= nfeat) for i in ids):
             blockers.append(f"pilot {k}: selected ID bounds invalid")
         if rec.get("n_selected") != len(ids):
             blockers.append(f"pilot {k}: n_selected mismatch")
 
         n_seen = rec.get("n_seen")
+        if n_seen != hist_nfeat:
+            blockers.append(f"pilot {k}: n_seen != historical n_features_total ({n_seen} != {hist_nfeat})")
         acc_sum = (rec.get("immediate_rejects", 0) + rec.get("direct_accepts", 0) + rec.get("deferred", 0))
         if n_seen != acc_sum:
             b1_accounting_failures.append(f"{k}:accounting_seen")
@@ -1394,7 +1506,14 @@ def cmd_audit(args) -> int:
         if rec.get("finalized") is not True:
             blockers.append(f"pilot {k}: finalized not true")
 
+        warnings_sel = rec.get("selector_warnings", [])
+        score_clamped = rec.get("score_clamped_nonfinite", 0)
+        if score_clamped != 0 or (isinstance(warnings_sel, list) and any("score failed" in str(w).lower() or "nonfinite" in str(w).lower() for w in warnings_sel)):
+            blockers.append(f"pilot {k}: selector warnings/nonfinite scores present")
+
         if rec.get("mode") == "B0_raw":
+            if int(rec.get("b1_transform_count", -1)) != 0:
+                blockers.append(f"pilot {k}: B0 transform_count != 0")
             b0p = {
                 "final_ids_equal": [int(x) for x in ids] == [int(x) for x in v2r.get("selected_feature_ids", [])],
                 "n_selected_equal": len(ids) == int(v2r.get("n_selected", -1)),
@@ -1409,9 +1528,8 @@ def cmd_audit(args) -> int:
             if rec.get("b0_parity_ok") is not True:
                 blockers.append(f"pilot {k}: saved b0_parity_ok not true")
         if rec.get("mode") == "B1_cardinality_q4":
-            # B1 transform count should cover visited features; at least n_seen or n_features_total depending on schedule
-            if rec.get("b1_transform_count", 0) <= 0:
-                b1_accounting_failures.append(f"{k}:missing_b1_transform_count")
+            if int(rec.get("b1_transform_count", -1)) != n_seen:
+                b1_accounting_failures.append(f"{k}:b1_transform_count!=n_seen")
 
     if b0_parity_failures:
         blockers.append(f"B0 parity failures: {len(b0_parity_failures)}")
