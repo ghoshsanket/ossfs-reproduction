@@ -163,16 +163,12 @@ def record_is_valid_for_resume(rec: dict, phase: str, expected_key: str, cfg: di
         if rec.get("sample_manifest_hash") and not isinstance(rec.get("sample_manifest_hash"), str):
             return False
         items = rec.get("items")
-        if not isinstance(items, list) or not items:
-            return False
-        return True
+        return isinstance(items, list) and bool(items)
     if phase == "pilot":
         if rec.get("phase") != "pilot" or rec.get("record_key") != expected_key:
             return False
         ids = rec.get("selected_feature_ids")
-        if not isinstance(ids, list):
-            return False
-        return True
+        return isinstance(ids, list)
     return False
 
 
@@ -407,13 +403,14 @@ def _namespaced_seed(*parts: Any) -> int:
     return int(digest[:16], 16)
 
 
-def _pcg64_rng(seed: int) -> np.random.Generator:
+def _pcg64_rng(seed: int):
     import numpy as np
     return np.random.default_rng(np.random.PCG64(np.uint64(seed & 0xFFFFFFFFFFFFFFFF)))
 
 
 def build_sample_plan(cfg: dict, cases: list[dict[str, Any]]) -> dict[str, Any]:
     import numpy as np
+
     diag = cfg["diagnose"]
     plan_cases = []
     for c in cases:
@@ -576,7 +573,13 @@ def cmd_prepare(args) -> int:
     blockers.extend(case_errs)
 
     # dataset provenance and split/order hashes
-    from ossfs_dd_data.workspace import manifest_path, processed_dir, resolve, splits_dir, stream_orders_dir
+    from ossfs_dd_data.workspace import (
+        manifest_path,
+        processed_dir,
+        resolve,
+        splits_dir,
+        stream_orders_dir,
+    )
     prov = {}
     consumed: list[dict[str, Any]] = []
     _add_consumed(consumed, "config", cfg_path)
@@ -782,8 +785,9 @@ def cmd_preflight(args) -> int:
 
 def run_one_diagnose(payload: dict) -> dict:
     import numpy as np
-    from ossfs_dd_data.workspace import splits_dir
+
     from ossfs_dd.runner import load_dataset
+    from ossfs_dd_data.workspace import splits_dir
     from ossfs_dd_stage4b.mi_bias import (
         conditional_permutation_null_cmi,
         encode_states_rows,
@@ -857,7 +861,7 @@ def run_one_diagnose(payload: dict) -> dict:
         # random features
         rf_ids = sample_case.get("random_features", {}).get("feature_ids", [])
         if not isinstance(rf_ids, list):
-            raise ValueError("malformed sample manifest: random_features.feature_ids")  # noqa: TRY301
+            raise TypeError("malformed sample manifest: random_features.feature_ids")  # noqa: TRY301
         for fid in rf_ids:
             col = Xtr[:, int(fid)]
             reject_nonfinite_numeric(col, f"feature_{fid}")
@@ -882,7 +886,7 @@ def run_one_diagnose(payload: dict) -> dict:
 
         def pair_items_for(stratum_name: str, pair_list: list[dict[str, Any]]) -> None:
             for recp in pair_list:
-                pair = recp["pair"] if "pair" in recp else recp
+                pair = recp.get("pair", recp)
                 if not isinstance(pair, (list, tuple)) or len(pair) != 2:
                     raise ValueError(f"malformed pair in {stratum_name}")  # noqa: TRY301
                 a_fid, b_fid = int(pair[0]), int(pair[1])
@@ -1042,8 +1046,9 @@ def cmd_diagnose(args) -> int:
 
 def run_one_pilot(payload: dict) -> dict:
     import numpy as np
-    from ossfs_dd_data.workspace import splits_dir, stream_orders_dir
+
     from ossfs_dd.runner import load_dataset
+    from ossfs_dd_data.workspace import splits_dir, stream_orders_dir
     from ossfs_dd_stage3d.scheduler import batch_size_for_p, make_schedule
     from ossfs_dd_stage3d.selector import make_discrete_batch_v2
     from ossfs_dd_stage4b.mi_bias import transform_column_b1
@@ -1133,7 +1138,7 @@ def run_one_pilot(payload: dict) -> dict:
             "score_clamped_nonfinite": score_clamped_nonfinite,
             "replay_seconds": round(elapsed, 6),
             "b1_transform_count": b1_transform_count if mode == "B1_cardinality_q4" else 0,
-            "b1_occupied_bins_histogram": {str(k): int(v) for k, v in zip(*np.unique(np.asarray(b1_occupied_bins, dtype=int), return_counts=True))} if b1_occupied_bins else {},
+            "b1_occupied_bins_histogram": {str(k): int(v) for k, v in zip(*np.unique(np.asarray(b1_occupied_bins, dtype=int), return_counts=True), strict=False)} if b1_occupied_bins else {},
         }
         # B0 parity check against baseline V2
         if mode == "B0_raw":
@@ -1310,9 +1315,8 @@ def cmd_audit(args) -> int:
         sm = load_json(sm_path)
         if sm.get("n_cases") != len(expected_case_keys(cfg)):
             blockers.append("sample_manifest n_cases mismatch")
-        if cfg.get("config_sha256") and (rd / "SOURCE_CONFIG.yaml").exists():
-            if sha256_file(rd / "SOURCE_CONFIG.yaml") != cfg.get("config_sha256"):
-                blockers.append("SOURCE_CONFIG.yaml hash mismatch vs frozen protocol")
+        if cfg.get("config_sha256") and (rd / "SOURCE_CONFIG.yaml").exists() and sha256_file(rd / "SOURCE_CONFIG.yaml") != cfg.get("config_sha256"):
+            blockers.append("SOURCE_CONFIG.yaml hash mismatch vs frozen protocol")
 
     blockers.extend(_check_stage4a_audit(s4a))
     _, case_errs = verify_case_records(cfg, v2, s4a)
@@ -1327,7 +1331,7 @@ def cmd_audit(args) -> int:
     prov_path = rd / "dataset_provenance.json"
     if prov_path.exists():
         prov = load_json(prov_path)
-        from ossfs_dd_data.workspace import manifest_path, processed_dir, resolve
+        from ossfs_dd_data.workspace import processed_dir, resolve
         for ds, d in prov.items():
             if d.get("manifest_status") != "EXACT_VERIFIED" or not d.get("sha256_ok"):
                 blockers.append(f"{ds}: provenance/manifest not ok")
@@ -1527,9 +1531,8 @@ def cmd_audit(args) -> int:
                 b0_parity_failures.append(k)
             if rec.get("b0_parity_ok") is not True:
                 blockers.append(f"pilot {k}: saved b0_parity_ok not true")
-        if rec.get("mode") == "B1_cardinality_q4":
-            if int(rec.get("b1_transform_count", -1)) != n_seen:
-                b1_accounting_failures.append(f"{k}:b1_transform_count!=n_seen")
+        if rec.get("mode") == "B1_cardinality_q4" and int(rec.get("b1_transform_count", -1)) != n_seen:
+            b1_accounting_failures.append(f"{k}:b1_transform_count!=n_seen")
 
     if b0_parity_failures:
         blockers.append(f"B0 parity failures: {len(b0_parity_failures)}")
@@ -1589,7 +1592,6 @@ def cmd_report(args) -> int:
     pilot_recs = [load_json(p) for p in sorted(sel_dir.glob("*.json"))] if sel_dir.exists() else []
 
     # Diagnostic summaries per dataset/stratum/encoding (no pooling overlapping strata)
-    diag_rows = []
     agg = {}
     for rec in diag_recs:
         ds = rec.get("dataset", "?")

@@ -60,9 +60,8 @@ def reject_nonfinite_numeric(x: Any, name: str = "array") -> np.ndarray:
     arr = np.asarray(x)
     if arr.size == 0:
         raise ValueError(f"empty {name}")
-    if np.issubdtype(arr.dtype, np.number) and not np.issubdtype(arr.dtype, np.bool_):
-        if not np.all(np.isfinite(arr.astype(np.float64, copy=False))):
-            raise ValueError(f"nonfinite numeric values in {name}")
+    if np.issubdtype(arr.dtype, np.number) and not np.issubdtype(arr.dtype, np.bool_) and not np.all(np.isfinite(arr.astype(np.float64, copy=False))):
+        raise ValueError(f"nonfinite numeric values in {name}")
     return arr
 
 
