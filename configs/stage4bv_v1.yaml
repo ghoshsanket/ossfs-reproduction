@@ -1,0 +1,62 @@
+# Stage 4B-V — predictive validation of frozen B0/B1 feature subsets
+# Implementation only. NOT executed by OpenCode. NOT an independent preregistration/confirmatory test.
+
+schema_version: 1
+stage: "4bv_predictive_validation"
+frozen_utc: "PLACEHOLDER_STAMPED_AT_PREPARE_TIME"
+freeze_note: "In-process chronological freeze. NOT an independently attested preregistration."
+declared_as_preregistration: false
+exploratory_post_hoc: true
+
+source:
+  stage4b_run_id: "stage4b_20261130T060759Z"
+  stage4b_layout: "stage4b/{run_id}"
+  v2_run_id: "v2par_20261128T084705Z"
+  v2_layout: "stage3d_v2_parallel/comparison_{run_id}"
+  stage4a_run_id: "stage4a_20261129T050443Z"
+  stage4a_layout: "stage4a/{run_id}"
+
+authorization:
+  datasets: [ARCENE, DEXTER, MADELON, GINA, GISETTE, SRBCT, LYMPHOMA, PROSTATE, LEUKEMIA]
+  forbidden: [DLBCL, BREAST]
+  required_manifest_status: EXACT_VERIFIED
+
+workload:
+  exact_cases:
+    - {dataset: ARCENE, arm: D2_V2, seeds: [11, 17], folds: [0, 1]}
+    - {dataset: DEXTER, arm: D2_V2_pilot, seeds: [11, 17], folds: [0, 1]}
+  modes: [B0_raw, B1_cardinality_q4]
+  classifiers: [knn, svm, cart]
+  nominal_outcomes: 48
+  nominal_pairs: 24
+
+classifiers:
+  knn:
+    type: sklearn.neighbors.KNeighborsClassifier
+    params: {n_neighbors: 5, weights: uniform, metric: minkowski, p: 2, n_jobs: 1}
+    preprocessing: none_raw_original_selected_columns
+  svm:
+    type: sklearn.pipeline.Pipeline
+    params:
+      scaler: {type: sklearn.preprocessing.StandardScaler}
+      svm: {type: sklearn.svm.SVC, kernel: linear, C: 1.0, tol: 0.001, max_iter: 2000000, probability: false}
+    preprocessing: train_only_standardization
+  cart:
+    type: sklearn.tree.DecisionTreeClassifier
+    params: {criterion: gini, splitter: best, random_state: 11}
+    preprocessing: none_raw_original_selected_columns
+
+screening:
+  mean_delta_tolerance_accuracy: -0.03
+  mean_delta_tolerance_balanced_accuracy: -0.03
+  individual_adverse_threshold: -0.05
+  cells: 6
+  pairs_per_cell: 4
+  note: "Descriptive engineering screen only; not formal noninferiority/confirmatory."
+
+parallel_resources:
+  execution_model: "process_pool_spawn_parent_atomic_publish"
+  workers_allowed: [1, 2, 4]
+  default_workers: 2
+  blas_threads_per_worker: 1
+  cpu_only: true
