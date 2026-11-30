@@ -409,8 +409,6 @@ def _pcg64_rng(seed: int):
 
 
 def build_sample_plan(cfg: dict, cases: list[dict[str, Any]]) -> dict[str, Any]:
-    import numpy as np
-
     diag = cfg["diagnose"]
     plan_cases = []
     for c in cases:
